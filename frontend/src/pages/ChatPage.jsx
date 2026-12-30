@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { PaperAirplaneIcon, UserIcon, CpuChipIcon, MicrophoneIcon, StopIcon, SpeakerWaveIcon, SpeakerXMarkIcon, PlayIcon, PauseIcon, Cog6ToothIcon } from '@heroicons/react/24/outline'
-import { elevenLabsService, VOICES, DEFAULT_VOICE_SETTINGS } from '../services/elevenlabs'
+import { elevenLabsService, ELEVENLABS_API_KEY, VOICES, DEFAULT_VOICE_SETTINGS } from '../services/elevenlabs'
 import { chatAPI, handleAPIError } from '../services/api'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -89,9 +89,8 @@ const ChatPage = () => {
   const checkElevenLabsSupport = async () => {
     try {
       // Проверяем наличие API ключа
-      const apiKey = process.env.REACT_APP_ELEVENLABS_API_KEY
-      if (apiKey && apiKey !== 'your-api-key-here') {
-        setElevenLabsSupported(true)
+      setElevenLabsSupported(Boolean(ELEVENLABS_API_KEY))
+      if (ELEVENLABS_API_KEY) {
         initializeElevenLabs()
       }
     } catch (error) {

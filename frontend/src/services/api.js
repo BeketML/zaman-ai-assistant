@@ -1,10 +1,27 @@
-const API_BASE_URL = 'https://zaman-back.vercel.app/api'
-// const API_BASE_URL = 'http://localhost:3000/api'
+// Service URLs, see .env.example
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api'
+const CHAT_URL = import.meta.env.VITE_CHAT_URL
+const ANALYTICS_URL = import.meta.env.VITE_ANALYTICS_URL
+const TRANSACTIONS_URL = import.meta.env.VITE_TRANSACTIONS_URL
 
 // Функция для получения userId из localStorage
 const getUserId = () => {
   return localStorage.getItem('userId') || 'user123'
 }
+
+// Goal deadlines are stored as Unix seconds, the date input gives 'YYYY-MM-DD'
+export const toUnixSeconds = (date) =>
+  typeof date === 'number' ? date : Math.floor(Date.parse(date) / 1000)
+
+// Field names of the goals table
+const toGoalFields = (goalData) => ({
+  goal_title: goalData.title,
+  goal_cost: parseFloat(goalData.targetAmount),
+  goal_cost_collected: parseFloat(goalData.currentAmount || 0),
+  deadline: toUnixSeconds(goalData.deadline),
+  category: goalData.category,
+  payment_period_cost: parseFloat(goalData.monthlyCost || 0)
+})
 
 // API для целей
 export const goalsAPI = {
@@ -17,12 +34,7 @@ export const goalsAPI = {
       },
       body: JSON.stringify({
         user_id: getUserId(),
-        title: goalData.title,
-        target_amount: parseFloat(goalData.targetAmount),
-        current_amount: parseFloat(goalData.currentAmount),
-        deadline: goalData.deadline,
-        category: goalData.category,
-        monthly_cost: parseFloat(goalData.monthlyCost || 0)
+        ...toGoalFields(goalData)
       })
     })
     
@@ -52,12 +64,7 @@ export const goalsAPI = {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        title: goalData.title,
-        target_amount: parseFloat(goalData.targetAmount),
-        current_amount: parseFloat(goalData.currentAmount),
-        deadline: goalData.deadline,
-        category: goalData.category,
-        monthly_cost: parseFloat(goalData.monthlyCost || 0)
+        ...toGoalFields(goalData)
       })
     })
     
@@ -191,7 +198,7 @@ export const authAPI = {
 export const chatAPI = {
   // Отправить сообщение в AI чат
   sendMessage: async (message, userId = getUserId()) => {
-    const response = await fetch('REDACTED/', {
+    const response = await fetch(CHAT_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -214,7 +221,7 @@ export const chatAPI = {
 export const badHabitsAPI = {
   // Получить анализ вредных привычек
   getBadHabitsAnalysis: async (startDate, endDate, userId = getUserId()) => {
-    const response = await fetch('REDACTED/ ', {
+    const response = await fetch(ANALYTICS_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -246,7 +253,7 @@ export const transactionsAPI = {
       endDate = now.toISOString().split('T')[0]
     }
 
-    const response = await fetch('REDACTED/', {
+    const response = await fetch(TRANSACTIONS_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

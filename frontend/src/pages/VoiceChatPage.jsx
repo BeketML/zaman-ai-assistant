@@ -12,7 +12,7 @@ import {
   UserIcon,
   CpuChipIcon
 } from '@heroicons/react/24/outline'
-import { elevenLabsService, VOICES, DEFAULT_VOICE_SETTINGS } from '../services/elevenlabs'
+import { elevenLabsService, ELEVENLABS_API_KEY, VOICES, DEFAULT_VOICE_SETTINGS } from '../services/elevenlabs'
 
 const VoiceChatPage = () => {
   const [isListening, setIsListening] = useState(false)
@@ -21,7 +21,7 @@ const VoiceChatPage = () => {
   const [conversationHistory, setConversationHistory] = useState([])
   const [currentTranscript, setCurrentTranscript] = useState('')
   const [speechSupported, setSpeechSupported] = useState(false)
-  const [elevenLabsSupported, setElevenLabsSupported] = useState(true)
+  const [elevenLabsSupported, setElevenLabsSupported] = useState(Boolean(ELEVENLABS_API_KEY))
   const [showSettings, setShowSettings] = useState(false)
   const [speechError, setSpeechError] = useState('')
   

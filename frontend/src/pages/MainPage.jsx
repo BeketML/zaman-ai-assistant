@@ -16,7 +16,7 @@ import {
 } from '@heroicons/react/24/outline'
 import ChartsSection from '../components/ChartsSection'
 import TransactionTest from '../components/TransactionTest'
-import { goalsAPI, habitsAPI, badHabitsAPI, paymentsAPI, balanceAPI, handleAPIError } from '../services/api'
+import { toUnixSeconds, goalsAPI, habitsAPI, badHabitsAPI, paymentsAPI, balanceAPI, handleAPIError } from '../services/api'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeSanitize from 'rehype-sanitize'
@@ -226,7 +226,7 @@ const MainPage = () => {
     try {
       if (editingPayment !== null) {
         // Редактирование существующего платежа
-        await paymentsAPI.updatePayment(editingPayment.id, paymentFormData)
+        await paymentsAPI.updatePayment(mandatoryPayments[editingPayment].required_payment_id, paymentFormData)
         
         const updatedPayments = mandatoryPayments.map((payment, index) => 
           index === editingPayment ? { ...payment, ...paymentFormData } : payment
@@ -240,7 +240,7 @@ const MainPage = () => {
         if (response.success) {
           const newPayment = {
             ...paymentFormData,
-            id: response.data.payment_id,
+            required_payment_id: response.data.required_payment_id,
             user_id: response.data.user_id
           }
           setMandatoryPayments([...mandatoryPayments, newPayment])
@@ -269,7 +269,7 @@ const MainPage = () => {
     setError(null)
     
     try {
-      await paymentsAPI.deletePayment(paymentToDelete.id)
+      await paymentsAPI.deletePayment(paymentToDelete.required_payment_id)
       const updatedPayments = mandatoryPayments.filter((_, i) => i !== index)
       setMandatoryPayments(updatedPayments)
     } catch (err) {
@@ -333,7 +333,7 @@ const MainPage = () => {
         
         // Обновляем локальное состояние
         const updatedGoals = goals.map((goal, index) => 
-          index === editingGoal ? { ...formData, id: goal.id, createdAt: goal.createdAt } : goal
+          index === editingGoal ? { ...formData, deadline: toUnixSeconds(formData.deadline), id: goal.id, createdAt: goal.createdAt } : goal
         )
         setGoals(updatedGoals)
         setEditingGoal(null)
@@ -345,6 +345,7 @@ const MainPage = () => {
           const newGoal = {
             ...formData,
             id: response.data.goal_id,
+            deadline: response.data.deadline,
             createdAt: response.data.created_at
           }
           setGoals([...goals, newGoal])

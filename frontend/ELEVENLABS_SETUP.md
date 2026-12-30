@@ -18,13 +18,13 @@
 Создайте файл `.env` в корне проекта:
 
 ```env
-REACT_APP_ELEVENLABS_API_KEY=your-actual-api-key-here
+VITE_ELEVENLABS_API_KEY=your-actual-api-key-here
 ```
 
 ### 3. Перезапуск приложения
 
 ```bash
-npm start
+npm run dev
 ```
 
 ## 🎵 Доступные голоса
@@ -93,7 +93,7 @@ npm start
 
 ### Проверка API ключа:
 ```javascript
-console.log(process.env.REACT_APP_ELEVENLABS_API_KEY)
+console.log(import.meta.env.VITE_ELEVENLABS_API_KEY)
 ```
 
 ### Проверка поддержки:

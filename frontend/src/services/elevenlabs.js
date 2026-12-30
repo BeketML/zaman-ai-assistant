@@ -1,5 +1,6 @@
 const ELEVENLABS_API_URL = 'https://api.elevenlabs.io/v1'
-const ELEVENLABS_API_KEY = 'REDACTED'
+// Vite puts VITE_* values into the public bundle: use a restricted key, or proxy the calls in production
+export const ELEVENLABS_API_KEY = import.meta.env.VITE_ELEVENLABS_API_KEY || ''
 
 // Доступные голоса ElevenLabs
 export const VOICES = {
