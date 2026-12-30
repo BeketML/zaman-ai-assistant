@@ -2,7 +2,7 @@ import boto3
 import json
 import logging
 import os
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Optional
 from decimal import Decimal
 
 # Configure logging
@@ -24,6 +24,11 @@ class DecimalEncoder(json.JSONEncoder):
         if isinstance(obj, Decimal):
             return float(obj)
         return super(DecimalEncoder, self).default(obj)
+
+
+def without_ids(items: List[Dict]) -> List[Dict]:
+    """Drop the fields that identify another user or their records"""
+    return [{k: v for k, v in item.items() if k not in ('user_id', 'goal_id', 'habit_id')} for item in items]
 
 
 class FinancialComparator:
@@ -188,16 +193,14 @@ class FinancialComparator:
                 profile
             )
 
-            logger.info(f"User {profile.get('user_id')} similarity: {similarity_score:.3f}")
-
             if similarity_score > best_score:
                 best_score = similarity_score
                 best_match = profile.get('user_id')
 
-        logger.info(f"Best match: {best_match} with score {best_score:.3f}")
+        logger.info(f"Best match score: {best_score:.3f}")
         return best_match
 
-    def get_goals(self, user_id: str, completed_only: bool = False) -> List[Dict]:
+    def get_goals(self, user_id: str) -> List[Dict]:
         """Retrieve goals for a user"""
         try:
             # Assuming there's a GSI on user_id
@@ -206,11 +209,6 @@ class FinancialComparator:
                 'KeyConditionExpression': 'user_id = :uid',
                 'ExpressionAttributeValues': {':uid': user_id}
             }
-
-            # Add filter for completed goals if requested
-            if completed_only:
-                query_params['FilterExpression'] = 'completed = :completed'
-                query_params['ExpressionAttributeValues'][':completed'] = True
 
             response = self.goals_table.query(**query_params)
             goals = response.get('Items', [])
@@ -225,10 +223,6 @@ class FinancialComparator:
         except Exception as e:
             logger.error(f"Error fetching goals for {user_id}: {str(e)}")
             return []
-
-    def get_completed_goals(self, user_id: str) -> List[Dict]:
-        """Retrieve completed goals for a user"""
-        return self.get_goals(user_id, completed_only=True)
 
     def get_good_habits(self, user_id: str) -> List[Dict]:
         """Retrieve good habits for a user"""
@@ -296,7 +290,7 @@ def lambda_handler(event, context):
     Input format:
     {
         "user_id": "string",
-        "input_text": "string"
+        "message": "string"
     }
 
     Output format:
@@ -308,7 +302,6 @@ def lambda_handler(event, context):
             "financial_profile": [...]
         },
         "similar_user": {
-            "user_id": "string",
             "goals": [...],
             "habits": [...],
             "financial_profile": [...]
@@ -317,10 +310,11 @@ def lambda_handler(event, context):
     """
     try:
         # Parse input
-        body = event if isinstance(event, dict) else json.loads(event.get('body', '{}'))
+        body = event.get('body', event)
+        if isinstance(body, str):
+            body = json.loads(body)
 
         user_id = body.get('user_id')
-        input_text = body.get('message', '')
 
         if not user_id:
             return {
@@ -331,7 +325,6 @@ def lambda_handler(event, context):
             }
 
         logger.info(f"Processing request for user_id: {user_id}")
-        logger.info(f"Input text: {input_text}")
 
         # Initialize comparator
         comparator = FinancialComparator()
@@ -341,13 +334,11 @@ def lambda_handler(event, context):
 
         if not similar_user_id:
             return {
-            'statusCode': 404,
-            'body': json.dumps({
-                'error': 'No similar users found or current user profile not found'
-            }, ensure_ascii=False)
-        }
-
-        logger.info(f"Found similar user: {similar_user_id}")
+                'statusCode': 404,
+                'body': json.dumps({
+                    'error': 'No similar users found or current user profile not found'
+                }, ensure_ascii=False)
+            }
 
         # Get data for CURRENT user
         current_goals = comparator.get_goals(user_id)
@@ -371,10 +362,10 @@ def lambda_handler(event, context):
                 'habits': current_habits,
                 'financial_profile': current_financial_profile
             },
+            # The caller must not learn who the similar user is
             'similar_user': {
-                'user_id': similar_user_id,
-                'goals': similar_goals,
-                'habits': similar_habits,
+                'goals': without_ids(similar_goals),
+                'habits': without_ids(similar_habits),
                 'financial_profile': similar_financial_profile
             }
         }
@@ -388,25 +379,11 @@ def lambda_handler(event, context):
             'body': json.dumps(response_data, cls=DecimalEncoder, ensure_ascii=False)
         }
 
-    except Exception as e:
-        logger.error(f"Error processing request: {str(e)}", exc_info=True)
+    except Exception:
+        logger.exception("Error processing request")
         return {
             'statusCode': 500,
             'body': json.dumps({
-                'error': 'Internal server error',
-                'message': str(e)
+                'error': 'Internal server error'
             }, ensure_ascii=False)
         }
-
-
-# # For local testing
-# if __name__ == '__main__':
-#     # Test event
-#     test_event = {
-#         'user_id': '2',
-#         'input_text': 'I am having troubles in reaching my savings goal, help me organize my habits'
-#     }
-
-#     result = lambda_handler(test_event, None)
-#     print(json.dumps(json.loads(result['body']), indent=2, cls=DecimalEncoder))
-
