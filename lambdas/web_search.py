@@ -1,10 +1,13 @@
 import json
+import logging
 import requests
 import os
 
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
 def lambda_handler(event, context):
     try:
-        # Получаем message из входящих данных
         if 'body' in event:
             body = json.loads(event['body']) if isinstance(event['body'], str) else event['body']
             message = body.get('message')
@@ -23,9 +26,9 @@ def lambda_handler(event, context):
                 })
             }
 
-        # API ключ Perplexity из переменной окружения
         api_key = os.getenv('PERPLEXITY_API_KEY')
         if not api_key:
+            logger.error("PERPLEXITY_API_KEY is not set")
             return {
                 'statusCode': 500,
                 'headers': {
@@ -33,7 +36,7 @@ def lambda_handler(event, context):
                     'Access-Control-Allow-Origin': '*'
                 },
                 'body': json.dumps({
-                    'error': 'PERPLEXITY_API_KEY environment variable is not set'
+                    'error': 'Web search is not configured'
                 })
             }
         url = "https://api.perplexity.ai/chat/completions"
@@ -43,7 +46,6 @@ def lambda_handler(event, context):
             "Content-Type": "application/json"
         }
 
-        # Системный промпт про Zaman Bank
         system_prompt = """
 You are the AI assistant for Zaman Bank, a leading Kazakhstani bank specializing in Islamic finance and digital banking services. Answer each user query clearly and professionally in English. Reference only up-to-date, accurate facts regarding the bank and Islamic banking; be concise, transparent, and friendly.
 
@@ -79,19 +81,14 @@ If the question is not directly related to banking, try to provide an answer rel
             "temperature": 0.7
         }
 
-        # Отправка запроса к Perplexity API
         response = requests.post(url, headers=headers, json=payload, timeout=30)
 
         if response.status_code == 200:
             result = response.json()
 
-            # Извлекаем только чистый текст ответа
             answer = result['choices'][0]['message']['content']
 
-            # Извлекаем ссылки на источники
-            citations = []
-            if 'citations' in result:
-                citations = [citation for citation in result['citations']]
+            citations = result.get('citations', [])
 
             return {
                 'statusCode': 200,
@@ -101,14 +98,15 @@ If the question is not directly related to banking, try to provide an answer rel
                 },
                 'body': json.dumps({
                     'message': message,
-                    'response': answer,  # Чистый текст ответа от AI
-                    'citations': citations,  # Ссылки на источники
-                    'sources_count': len(citations),  # Количество источников
+                    'response': answer,
+                    'citations': citations,
+                    'sources_count': len(citations),
                     'model': 'sonar',
                     'bank': 'Zaman Bank'
                 })
             }
         else:
+            logger.error(f"Perplexity API error {response.status_code}: {response.text[:500]}")
             return {
                 'statusCode': response.status_code,
                 'headers': {
@@ -116,12 +114,12 @@ If the question is not directly related to banking, try to provide an answer rel
                     'Access-Control-Allow-Origin': '*'
                 },
                 'body': json.dumps({
-                    'error': f'Perplexity API error: {response.status_code}',
-                    'details': response.text
+                    'error': f'Perplexity API error: {response.status_code}'
                 })
             }
 
-    except Exception as e:
+    except Exception:
+        logger.exception("Error in web_search handler")
         return {
             'statusCode': 500,
             'headers': {
@@ -129,16 +127,14 @@ If the question is not directly related to banking, try to provide an answer rel
                 'Access-Control-Allow-Origin': '*'
             },
             'body': json.dumps({
-                'error': 'Internal server error',
-                'details': str(e)
+                'error': 'Internal server error'
             })
         }
 
-# Для локального тестирования
+# Manual run, needs PERPLEXITY_API_KEY
 if __name__ == "__main__":
-    # Тестовый запрос
     test_event = {
-        "message": "Какие виды кредитов предоставляет банк?"
+        "message": "What financing products does the bank offer?"
     }
 
     result = lambda_handler(test_event, None)

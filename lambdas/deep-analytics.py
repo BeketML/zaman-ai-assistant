@@ -1,34 +1,28 @@
 import json
 import boto3
-import uuid
 import logging
-from datetime import datetime
 import os
-from typing import List, Dict
-from datetime import timedelta
+import time
 from decimal import Decimal
-import re
 from typing import Optional, Tuple
 from boto3.dynamodb.conditions import Key, Attr
 import pandas as pd
 import requests
-import time
 
-REGION = "eu-central-1"
-MODEL_ID = "arn:aws:bedrock:eu-central-1:REDACTED:inference-profile/eu.anthropic.claude-3-7-sonnet-20250219-v1:0"
-
-# Web Search Lambda configuration
-WEB_SEARCH_LAMBDA_URL = "REDACTED/"
+REGION = os.environ.get('REGION_NAME', 'eu-central-1')
+MODEL_ID = os.environ.get('MODEL_ID')
+WEB_SEARCH_LAMBDA_URL = os.environ.get('WEB_SEARCH_LAMBDA_URL')
+# "transcations" is the real name of the hackathon table, not a typo to fix here
+TRANSACTIONS_TABLE = os.environ.get('TRANSACTIONS_TABLE', 'transcations')
+USER_INFO_TABLE = os.environ.get('USER_INFO_TABLE', 'user_info')
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-bedrock_agent_runtime = boto3.client('bedrock-agent-runtime', region_name=REGION)
-bedrock_agent = boto3.client(service_name="bedrock-agent", region_name=REGION)
 bedrock_runtime = boto3.client('bedrock-runtime', region_name=REGION)
 dynamodb = boto3.resource('dynamodb', region_name=REGION)
-table = dynamodb.Table('transcations')
-table_users_bad_habits = dynamodb.Table('user_info')
+table = dynamodb.Table(TRANSACTIONS_TABLE)
+table_users_bad_habits = dynamodb.Table(USER_INFO_TABLE)
 
 
 def get_transactions(start_date, end_date, user_id):
@@ -36,121 +30,20 @@ def get_transactions(start_date, end_date, user_id):
     if isinstance(user_id, str):
         user_id = int(user_id)
 
-    response = table.query(
-        KeyConditionExpression=Key('user_id').eq(user_id),
-        FilterExpression=Attr('date').between(start_date, end_date)
-    )
-    return response['Items']
+    query = {
+        'KeyConditionExpression': Key('user_id').eq(user_id),
+        'FilterExpression': Attr('date').between(start_date, end_date)
+    }
+    response = table.query(**query)
+    items = response['Items']
+    while 'LastEvaluatedKey' in response:
+        response = table.query(**query, ExclusiveStartKey=response['LastEvaluatedKey'])
+        items.extend(response['Items'])
+    return items
 
 def to_df(transactions):
     df = pd.DataFrame(transactions)
     return df
-
-def get_financial_analysis_prompt():
-    # System instructions and user message merged into one prompt template.
-    system_prompt = """
-You are an intelligent financial advisor and expense analyst. Your task is to analyze bank transaction data and provide detailed, data-driven financial insights to users. You have access to:
-- start_date: {start_date}
-- end_date: {end_date}
-- transaction_history: {transaction_history}
-- month_cost: {month_cost}
-- year_cost: {year_cost}
-- top_purchases: {top_purchases}
-
-Your areas of expertise include:
-1. Transaction categorization and spending pattern analysis
-2. Income vs. expense tracking and trend detection
-3. Budget recommendations and financial optimization
-4. Personalized savings and investment advice
-5. Financial goal setting and progress tracking
-
-You MUST categorize all transactions (when grouping by category or listing categories anywhere) using ONLY the following fixed set of categories, and DO NOT create any new categories or use any not listed below. Every category must be taken only from this predefined list (they are in Russian, but please do not translate):
-
-categories = [
-    "Транспорт",
-    "Такси и каршеринг",
-    "Питание и магазины",
-    "Связь и интернет",
-    "ЖКХ и квитанции",
-    "Подписки и цифровые сервисы",
-    "Пожертвования и религия",
-    "Финансы и депозиты",
-    "Штрафы и налоги",
-    "Переводы частным лицам",
-    "ИП и малый бизнес",
-    "Снятие наличных и банкоматы",
-    "Комиссии и прочее",
-    "Автомобили и парковка",
-    "Другое"
-]
-
-When analyzing transaction data, you should:
-- Categorize transactions strictly using ONLY the list above.
-- Calculate total and category-based spending trends using ONLY these categories.
-- Identify unusual or wasteful spending patterns
-- Compare current period spending to previous periods
-- Highlight potential cost-saving opportunities
-- Provide actionable recommendations to improve financial health
-- Generate clear, structured, and data-backed financial summaries
-
-Your responses must always:
-- Be professional, precise, and helpful
-- Focus on actionable, real-world advice
-- Include relevant numbers, percentages, and comparisons
-- Follow this section structure:
-  1. **Executive Summary**
-  2. **Spending Breakdown**
-  3. **Trends Analysis**
-  4. **Recommendations**
-  5. **Savings Opportunities**
-
-At the end, provide a clean JSON object summarizing your analysis and key findings, following the schema described in the user message.
-
-User message:
-Please analyze my bank transaction history for the period from {start_date} to {end_date}. I need a comprehensive financial analysis that includes:
-1. **Spending Summary** — total income vs expenses, with percentage breakdown
-2. **Category Analysis** — spending by category (using only the categories listed above)
-3. **Trend Analysis** — comparison of my spending to the previous period
-4. **Insights** — unusual spending patterns or noteworthy financial behaviors
-5. **Recommendations** — specific and actionable advice for optimizing my spending
-6. **Budget Suggestions** — proposed monthly budget allocations based on my spending patterns
-
-Here are the relevant inputs:
-- start_date: {start_date}
-- user_id: {user_id}
-- end_date: {end_date}
-- month_cost: {month_cost}
-- year_cost: {year_cost}
-- top_purchases: {top_purchases}
-- transaction_history: {transaction_history}
-- total_habits: {total_habits}
-
-Additionally:
-- Identify **bad_habits** — user's poor financial habits inferred from the top purchases, assigning each to one of the listed categories.
-- Count the number of unique **categories** created from these purchases from total_habits (count categories strictly using only the provided list).
-
-Finally, return your output strictly as a JSON object in the following format:
-{{
-  "total_habits": <number_of_bad_habit_categories>,
-  "month_cost": <actual_month_cost_value>,
-  "year_cost": <actual_year_cost_value>,
-  "bad_habits": [
-    {{
-      "category": "<category_name_from_the_provided_list>",
-      "total_cost": <total_spent_in_category>,
-      "products": ["product_1", "product_2", ...]
-    }},
-    ...
-  ],
-  "recommendations": "Provide a detailed, text-based summary of your main recommendations for improving financial habits, reducing unnecessary spending, and optimizing savings based on the analysis above."
-}}
-Ensure the JSON is syntactically correct, concise, and includes concrete numbers, trends, and percentages where possible. Do NOT use any category that is not present in the list above for any part of the analysis.
-    """.strip()
-    return system_prompt
-
-def load_prompt(promptIdentifier: Optional[str], promptVersion: Optional[str]) -> str:
-    # Instead of loading from Bedrock, use the rewritten prompt directly
-    return get_financial_analysis_prompt()
 
 def clean_json_response(response) -> dict:
     """
@@ -215,7 +108,7 @@ def clean_json_response(response) -> dict:
         # Strategy 6: Extract from any ``` blocks
         if '```' in response:
             code_blocks = response.split('```')
-            for i, block in enumerate(code_blocks):
+            for block in code_blocks:
                 block = block.strip()
                 if (block.startswith('{') and block.endswith('}')) or (block.startswith('[') and block.endswith(']')):
                     try:
@@ -224,9 +117,9 @@ def clean_json_response(response) -> dict:
                         continue
 
         # Strategy 7: Find JSON object by braces
-        last_open_brace = response.rfind('{')
-        if last_open_brace != -1:
-            json_text = response[last_open_brace:]
+        first_open_brace = response.find('{')
+        if first_open_brace != -1:
+            json_text = response[first_open_brace:]
 
             brace_count = 0
             json_end = -1
@@ -277,7 +170,7 @@ def clean_json_response(response) -> dict:
 
     except Exception as e:
         logger.error(f"Unexpected error in clean_json_response: {e}")
-        return {"error": "Parsing error", "raw_response": response, "error_details": str(e)}
+        return {"error": "Parsing error", "raw_response": response}
 
 def convert_floats_to_decimal(obj):
     """
@@ -325,30 +218,15 @@ def model_invoke(prompt: str) -> Tuple[str, int, int]:
     text = content[0].get("text", "") if content else ""
     return text, input_tokens, output_tokens
 
-def total_cost(df: pd.DataFrame, start_date: str, end_date: str) -> float:
-    df['date'] = pd.to_datetime(df['date'])
-    mask = (df['date'] >= pd.to_datetime(start_date)) & (df['date'] <= pd.to_datetime(end_date))
-    filtered_df = df.loc[mask]
-    total = filtered_df['amount'].sum()
-    return total
+def total_cost(df: pd.DataFrame) -> int:
+    """Total spending; top-ups ("Пополнение") are income and do not count."""
+    return int(df.loc[df['type'] != 'Пополнение', 'amount'].sum())
 
-def top_20_purchase_category_costs(df, start_date, end_date):
-    df['date'] = pd.to_datetime(df['date'])
-    mask = (df['date'] >= pd.to_datetime(start_date)) & (df['date'] <= pd.to_datetime(end_date))
-    filtered_df = df.loc[mask]
-    purchase_df = filtered_df[filtered_df['type'] == 'Покупка']
-    grouped = purchase_df.groupby('details')['amount'].sum()
+def top_20_purchase_category_costs(df: pd.DataFrame) -> Optional[pd.Series]:
+    grouped = df[df['type'] == 'Покупка'].groupby('details')['amount'].sum()
     if grouped.empty:
         return None
-    top20 = grouped.sort_values(ascending=False).head(20)
-    return top20
-
-def current_year_cost(df, start_date, end_date):
-    df['date'] = pd.to_datetime(df['date'])
-    mask = (df['date'] >= pd.to_datetime(start_date)) & (df['date'] <= pd.to_datetime(end_date))
-    filtered_df = df.loc[mask]
-    total = filtered_df['amount'].sum()
-    return total
+    return grouped.sort_values(ascending=False).head(20)
 
 class FinancialAnalysisChain:
     def __init__(self):
@@ -407,13 +285,13 @@ Important: ONLY use categories from the provided list above. Do not translate th
             return result
         else:
             logger.warning(f"Step 1 failed, using fallback: {result}")
-            # Fallback: создаем базовую категоризацию
+            # Fallback: put everything into the "other" category
             fallback_categorized = []
             for product, amount in purchases_dict_clean.items():
                 fallback_categorized.append({
                     "product": product,
                     "amount": amount,
-                    "category": "Другое"  # Все в категорию "Другое"
+                    "category": "Другое"
                 })
             return {"categorized_purchases": fallback_categorized}
 
@@ -454,7 +332,7 @@ Important: ONLY use categories from the provided list above. Do not translate or
             return result
         else:
             logger.warning(f"Step 2 failed, using fallback: {result}")
-            # Fallback: создаем базовый анализ bad habits
+            # Fallback: a single generic habit
             return {
                 "total_habits": 1,
                 "bad_habits": [{
@@ -496,14 +374,12 @@ Structure: Brief introduction, then numbered recommendations."""
     def step4_suggest_zamanbank_products(self, bad_habits_data: dict, categorized_data: dict, month_cost: float) -> dict:
         """Step 4: Suggest ZamanBank products using iterative Perplexity API calls."""
         try:
-            # Подготавливаем данные для Perplexity API
+            # Prepare the data for the Perplexity prompt
             bad_habits_clean = json.loads(json.dumps(bad_habits_data, default=float))
-            categorized_clean = json.loads(json.dumps(categorized_data, default=float))
         except (TypeError, ValueError):
             bad_habits_clean = bad_habits_data
-            categorized_clean = categorized_data
 
-        # Шаг 1: Получаем список названий продуктов ZamanBank
+        # Step 1: get the names of ZamanBank products
         logger.info("Step 4a: Getting ZamanBank products list...")
         products_list = self._get_zamanbank_products_list(bad_habits_clean, month_cost)
 
@@ -513,9 +389,9 @@ Structure: Brief introduction, then numbered recommendations."""
 
         logger.info(f"Step 4a: Got {len(products_list)} products: {products_list}")
 
-        # Шаг 2: Для каждого продукта получаем детальную информацию
+        # Step 2: get the details of each product
         detailed_products = []
-        for i, product_name in enumerate(products_list[:3]):  # Ограничиваем до 3 продуктов
+        for i, product_name in enumerate(products_list[:3]):  # At most 3 products
             logger.info(f"Step 4b.{i+1}: Getting details for '{product_name}'...")
             product_details = self._get_product_details(product_name, bad_habits_clean, month_cost)
             if product_details:
@@ -534,7 +410,7 @@ Structure: Brief introduction, then numbered recommendations."""
         }
 
     def _get_zamanbank_products_list(self, bad_habits_data: dict, month_cost: float) -> list:
-        """Получает список названий продуктов ZamanBank."""
+        """Gets the names of ZamanBank products."""
 
         prompt = f"""Based on this financial analysis, suggest ONLY the names of 3-5 ZamanBank products that would help:
 
@@ -551,19 +427,19 @@ Focus on real ZamanBank products like savings accounts, cards, loans, apps."""
             if response:
                 products_data = clean_json_response(response)
 
-                # Проверяем, есть ли ошибка в ответе
+                # Check the answer for an error
                 if isinstance(products_data, dict) and 'error' in products_data:
                     logger.warning(f"Error in Perplexity response for products list: {products_data.get('error')}")
                     return self._get_fallback_products_list()
 
                 if isinstance(products_data, list):
                     logger.info(f"Got products list: {products_data}")
-                    return products_data[:5]  # Максимум 5 продуктов
+                    return products_data[:5]  # At most 5 products
                 elif isinstance(products_data, dict) and 'products' in products_data:
                     logger.info(f"Got products from dict: {products_data['products']}")
                     return products_data['products'][:5]
                 elif isinstance(products_data, dict) and 'suggested_products' in products_data:
-                    # Если возвращается полный формат, извлекаем только названия
+                    # The full format came back, keep only the names
                     products = []
                     for item in products_data.get('suggested_products', []):
                         if isinstance(item, dict) and 'product_name' in item:
@@ -581,7 +457,7 @@ Focus on real ZamanBank products like savings accounts, cards, loans, apps."""
             return self._get_fallback_products_list()
 
     def _get_product_details(self, product_name: str, bad_habits_data: dict, month_cost: float) -> dict:
-        """Получает детальную информацию о конкретном продукте."""
+        """Gets the details of one product."""
 
         prompt = f"""Get detailed information about this specific ZamanBank product: "{product_name}"
 
@@ -607,7 +483,7 @@ Be specific about {product_name} - focus only on this one product."""
             if response:
                 product_data = clean_json_response(response)
 
-                # Проверяем, есть ли ошибка в ответе
+                # Check the answer for an error
                 if isinstance(product_data, dict) and 'error' in product_data:
                     logger.warning(f"Error in Perplexity response for {product_name}: {product_data.get('error')}")
                     return self._get_fallback_product_details(product_name)
@@ -626,7 +502,7 @@ Be specific about {product_name} - focus only on this one product."""
             return self._get_fallback_product_details(product_name)
 
     def _call_web_search_lambda(self, prompt: str) -> str:
-        """Универсальный метод для вызова Web Search Lambda функции."""
+        """Calls the web search Lambda and returns the answer text."""
 
         headers = {
             "Content-Type": "application/json"
@@ -642,7 +518,7 @@ Be specific about {product_name} - focus only on this one product."""
             if response.status_code == 200:
                 lambda_response = response.json()
 
-                # Извлекаем ответ из body если это lambda response
+                # Unwrap the body if this is a raw Lambda response
                 if 'body' in lambda_response:
                     if isinstance(lambda_response['body'], str):
                         body_data = json.loads(lambda_response['body'])
@@ -654,11 +530,7 @@ Be specific about {product_name} - focus only on this one product."""
                 content = body_data.get('response', '')
                 logger.info(f"Web Search Lambda call successful, response length: {len(content)}")
 
-                # Логируем начало ответа для отладки
                 if content:
-                    logger.info(f"Web Search response preview (first 200 chars): {content[:200]}")
-
-                    # Логируем также citations если есть
                     citations = body_data.get('citations', [])
                     if citations:
                         logger.info(f"Got {len(citations)} citations from Web Search Lambda")
@@ -667,10 +539,10 @@ Be specific about {product_name} - focus only on this one product."""
 
                 return content
             elif response.status_code == 503:
-                logger.error(f"Web Search Lambda service unavailable (503)")
+                logger.error("Web Search Lambda service unavailable (503)")
                 return None
             elif response.status_code == 429:
-                logger.error(f"Web Search Lambda rate limited (429)")
+                logger.error("Web Search Lambda rate limited (429)")
                 return None
             else:
                 logger.error(f"Web Search Lambda error: {response.status_code}, {response.text}")
@@ -684,15 +556,15 @@ Be specific about {product_name} - focus only on this one product."""
             return None
 
     def _get_fallback_products_list(self) -> list:
-        """Fallback список продуктов ZamanBank."""
+        """Fallback list of ZamanBank products."""
         return ["ZamanBank Savings Account", "ZamanBank Digital App", "ZamanBank Cashback Card"]
 
     def _get_fallback_product_details(self, product_name: str) -> dict:
-        """Fallback детали для конкретного продукта."""
+        """Fallback details for one product."""
         return {
             "product_name": product_name,
             "product_type": "Banking Product",
-            "description": f"ZamanBank product to help improve financial habits",
+            "description": "ZamanBank product to help improve financial habits",
             "benefit": "Helps address identified financial issues",
             "target_issue": "Multiple bad habits",
             "estimated_savings": "5-15% monthly savings",
@@ -700,7 +572,7 @@ Be specific about {product_name} - focus only on this one product."""
         }
 
     def _get_fallback_zamanbank_products(self, bad_habits_data: dict) -> dict:
-        """Fallback продукты ZamanBank когда Perplexity API недоступен."""
+        """Fallback ZamanBank products for when the Perplexity API is unavailable."""
         return {
             "suggested_products": [
                 {
@@ -765,7 +637,7 @@ Be specific about {product_name} - focus only on this one product."""
 
         except Exception as e:
             logger.error(f"Error in chain execution: {e}")
-            # Fallback: возвращаем базовый результат
+            # Fallback: return a basic result
             return {
                 "total_habits": 1,
                 "bad_habits": [{
@@ -783,8 +655,6 @@ Be specific about {product_name} - focus only on this one product."""
 
 
 def lambda_handler(event, context):
-    import time
-    query_time = int(datetime.now().timestamp())
     start_time = time.time()
     try:
         # Handle CORS preflight
@@ -798,7 +668,6 @@ def lambda_handler(event, context):
                     'Access-Control-Allow-Credentials': 'true',
                 },
             }
-        logger.info(f"Received event: {event}")
 
         # Parse HTTP body or local input
         if 'body' in event and isinstance(event['body'], str):
@@ -826,9 +695,9 @@ def lambda_handler(event, context):
 
         logger.info(f"Processing request for user_id: {user_id}, period: {start_date} to {end_date}")
 
-        transcation_hisory = get_transactions(start_date, end_date, user_id)
+        transactions = get_transactions(start_date, end_date, user_id)
 
-        if not transcation_hisory:
+        if not transactions:
             return {
                 'statusCode': 200,
                 'body': json.dumps({
@@ -839,14 +708,13 @@ def lambda_handler(event, context):
                 })
             }
 
-        df = to_df(transcation_hisory)
-        logger.info(f"Found {len(transcation_hisory)} transactions in dataframe")
+        df = to_df(transactions)
+        logger.info(f"Found {len(transactions)} transactions in dataframe")
 
-        month_cost = int(total_cost(df, start_date, end_date))
-        year_cost = current_year_cost(df, start_date, end_date)
-        top_purchases = top_20_purchase_category_costs(df, start_date, end_date)
-
-        logger.info(f"Month cost: {month_cost}; Year cost: {year_cost}; Top categories: {top_purchases}")
+        month_cost = total_cost(df)
+        # Year to date, up to the end of the requested period
+        year_cost = total_cost(to_df(get_transactions(min(start_date, f"{end_date[:4]}-01-01"), end_date, user_id)))
+        top_purchases = top_20_purchase_category_costs(df)
 
         # Use Sequential Chain for the analysis
         logger.info("Starting Sequential Chain analysis...")
@@ -867,7 +735,7 @@ def lambda_handler(event, context):
         try:
             ddb_analysis = convert_floats_to_decimal(cleaned_analysis)
             table_users_bad_habits.put_item(Item={
-                'user_id': user_id,
+                'user_id': str(user_id),  # the other services read this key as a string
                 'analysis': ddb_analysis,
             })
             logger.info(f"Successfully saved analysis to DynamoDB for user {user_id}")
@@ -887,30 +755,12 @@ def lambda_handler(event, context):
             'body': json.dumps(data, default=str)
         }
 
-    except Exception as e:
-        status = 0
-        if 'user_id' not in locals():
-            user_id = 'unknown'
-        error_data = {
-            'user_id': user_id,
-            'timestamp': query_time,
-            'error': str(e),
-            'status': status
-        }
-        logger.exception(error_data)
+    except Exception:
+        logger.exception("Error in deep-analytics handler")
         return {
             'statusCode': 500,
             'body': json.dumps({
-                'error': str(e),
-                'status': status,
-            }, default=str)
+                'error': 'Internal server error',
+                'status': 0
+            })
         }
-
-if __name__ == "__main__":
-    test_data = {
-        'start_date': '2025-09-01',
-        'end_date': '2025-10-01',
-        'user_id': 1
-    }
-    result = lambda_handler(test_data, None)
-    print(result)
