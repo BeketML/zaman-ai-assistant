@@ -1,42 +1,23 @@
-# Environment variables
+# Secrets and local configuration
 .env
-.env.local
-.env.production
-
-# API Keys and secrets
-*api_key*
-*secret*
-*password*
+.env.*
+!.env.example
 
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
+.venv/
+venv/
+.ruff_cache/
+
+# Node
+node_modules/
 dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
+.vercel/
 
-# IDE
-.vscode/
+# IDE and OS
 .idea/
-*.swp
-*.swo
-
-# OS
+.vscode/
 .DS_Store
 Thumbs.db
 
