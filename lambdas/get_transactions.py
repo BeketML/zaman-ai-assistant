@@ -5,13 +5,13 @@ from datetime import datetime
 from typing import Optional
 from boto3.dynamodb.conditions import Key, Attr
 
-REGION = "us-east-1"
+REGION = "eu-central-1"
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 dynamodb = boto3.resource('dynamodb', region_name=REGION)
-table = dynamodb.Table('Transactions')
+table = dynamodb.Table('transcations')
 
 def get_transactions(start_date, end_date, user_id):
     """
@@ -20,7 +20,7 @@ def get_transactions(start_date, end_date, user_id):
     # Преобразуем user_id в число, если это строка
     if isinstance(user_id, str):
         user_id = int(user_id)
-    
+
     try:
         response = table.query(
             KeyConditionExpression=Key('user_id').eq(user_id),
@@ -41,7 +41,7 @@ def lambda_handler(event, context):
         start_date = None
         end_date = None
         user_id = None
-        
+
         # Сначала проверяем прямые параметры
         if all(key in event for key in ['start_date', 'end_date', 'user_id']):
             start_date = event.get('start_date')
@@ -71,22 +71,22 @@ def lambda_handler(event, context):
                     'error': 'Missing required parameters: start_date, end_date, user_id',
                     'status': 0
                 }),
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*',
-                    'Access-Control-Allow-Methods': '*',
-                    'Access-Control-Allow-Headers': '*',
-                    'Access-Control-Allow-Credentials': 'true',
-                }
+                # 'headers': {
+                #     'Content-Type': 'application/json',
+                #     'Access-Control-Allow-Origin': '*',
+                #     'Access-Control-Allow-Methods': '*',
+                #     'Access-Control-Allow-Headers': '*',
+                #     'Access-Control-Allow-Credentials': 'true',
+                # }
             }
-        
+
         logger.info(f"Getting transactions for user_id: {user_id}, period: {start_date} to {end_date}")
-        
+
         # Получаем транзакции из DynamoDB
         transactions = get_transactions(start_date, end_date, user_id)
-        
+
         logger.info(f"Found {len(transactions)} transactions")
-        
+
         return {
             'statusCode': 200,
             'body': json.dumps({
@@ -97,15 +97,15 @@ def lambda_handler(event, context):
                 'count': len(transactions),
                 'status': 1
             }, default=str),
-            'headers': {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': '*',
-                'Access-Control-Allow-Headers': '*',
-                'Access-Control-Allow-Credentials': 'true',
-            }
+            # 'headers': {
+            #     'Content-Type': 'application/json',
+            #     'Access-Control-Allow-Origin': '*',
+            #     'Access-Control-Allow-Methods': '*',
+            #     'Access-Control-Allow-Headers': '*',
+            #     'Access-Control-Allow-Credentials': 'true',
+            # }
         }
-        
+
     except Exception as e:
         logger.error(f"Error in get_all_transactions_handler: {str(e)}")
         return {
@@ -114,13 +114,13 @@ def lambda_handler(event, context):
                 'error': str(e),
                 'status': 0
             }),
-            'headers': {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': '*',
-                'Access-Control-Allow-Headers': '*',
-                'Access-Control-Allow-Credentials': 'true',
-            }
+            # 'headers': {
+            #     'Content-Type': 'application/json',
+            #     'Access-Control-Allow-Origin': '*',
+            #     'Access-Control-Allow-Methods': '*',
+            #     'Access-Control-Allow-Headers': '*',
+            #     'Access-Control-Allow-Credentials': 'true',
+            # }
         }
 
 if __name__ == "__main__":

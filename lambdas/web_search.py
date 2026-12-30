@@ -10,7 +10,7 @@ def lambda_handler(event, context):
             message = body.get('message')
         else:
             message = event.get('message')
-        
+
         if not message:
             return {
                 'statusCode': 400,
@@ -23,15 +23,26 @@ def lambda_handler(event, context):
                 })
             }
 
-        # API ключ Perplexity 
-        api_key = "REDACTED"
+        # API ключ Perplexity из переменной окружения
+        api_key = os.getenv('PERPLEXITY_API_KEY')
+        if not api_key:
+            return {
+                'statusCode': 500,
+                'headers': {
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*'
+                },
+                'body': json.dumps({
+                    'error': 'PERPLEXITY_API_KEY environment variable is not set'
+                })
+            }
         url = "https://api.perplexity.ai/chat/completions"
-        
+
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json"
         }
-        
+
         # Системный промпт про Zaman Bank
         system_prompt = """
 You are the AI assistant for Zaman Bank, a leading Kazakhstani bank specializing in Islamic finance and digital banking services. Answer each user query clearly and professionally in English. Reference only up-to-date, accurate facts regarding the bank and Islamic banking; be concise, transparent, and friendly.
@@ -57,7 +68,7 @@ Here are the **best websites with real-time inflation updates**:
 
 If the question is not directly related to banking, try to provide an answer relevant to Zaman Bank’s domain or Islamic finance.
         """
-        
+
         payload = {
             "model": "sonar",
             "messages": [
@@ -67,21 +78,21 @@ If the question is not directly related to banking, try to provide an answer rel
             "max_tokens": 512,
             "temperature": 0.7
         }
-        
+
         # Отправка запроса к Perplexity API
         response = requests.post(url, headers=headers, json=payload, timeout=30)
-        
+
         if response.status_code == 200:
             result = response.json()
-            
+
             # Извлекаем только чистый текст ответа
             answer = result['choices'][0]['message']['content']
-            
+
             # Извлекаем ссылки на источники
             citations = []
             if 'citations' in result:
                 citations = [citation for citation in result['citations']]
-            
+
             return {
                 'statusCode': 200,
                 'headers': {
@@ -109,7 +120,7 @@ If the question is not directly related to banking, try to provide an answer rel
                     'details': response.text
                 })
             }
-            
+
     except Exception as e:
         return {
             'statusCode': 500,
@@ -129,6 +140,6 @@ if __name__ == "__main__":
     test_event = {
         "message": "Какие виды кредитов предоставляет банк?"
     }
-    
+
     result = lambda_handler(test_event, None)
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -3,7 +3,7 @@ import boto3
 import uuid
 import logging
 from datetime import datetime
-import os 
+import os
 from typing import List, Dict
 from datetime import timedelta
 from decimal import Decimal
@@ -29,7 +29,7 @@ def lambda_handler(event, context):
     try:
         # Получаем user_id из event - поддерживаем разные форматы
         user_id = None
-        
+
         # Сначала проверяем прямой параметр
         if 'user_id' in event:
             user_id = event.get('user_id')
@@ -43,7 +43,7 @@ def lambda_handler(event, context):
                 user_id = body.get('user_id')
             except (json.JSONDecodeError, TypeError):
                 pass
-        
+
         if not user_id:
             return {
                 'statusCode': 400,
@@ -59,10 +59,10 @@ def lambda_handler(event, context):
                 #     'Access-Control-Allow-Credentials': 'true',
                 # }
             }
-        
+
         # Логируем исходный user_id для отладки
         logger.info(f"Original user_id: {user_id}, type: {type(user_id)}")
-        
+
         # Попробуем получить информацию о схеме таблицы
         try:
             table_description = table_users_bad_habits.meta.client.describe_table(
@@ -72,11 +72,11 @@ def lambda_handler(event, context):
             logger.info(f"Table key schema: {key_schema}")
         except Exception as e:
             logger.warning(f"Could not describe table: {e}")
-        
+
         # Сначала попробуем как строку (возможно таблица ожидает строку)
         user_id_str = str(user_id)
         logger.info(f"Trying to get item with user_id as string: {user_id_str}")
-        
+
         try:
             # Попытка 1: user_id как строка
             response = table_users_bad_habits.get_item(
@@ -98,13 +98,13 @@ def lambda_handler(event, context):
             except Exception as e2:
                 logger.error(f"Failed with both string and int user_id. String error: {e1}, Int error: {e2}")
                 raise e2
-        
+
         # Проверяем, найдена ли запись
         if 'Item' in response:
             item = response['Item']
             # Извлекаем analysis из ответа
             analysis = item.get('analysis', {})
-            
+
             return {
                 'statusCode': 200,
                 'body': json.dumps({
@@ -137,7 +137,7 @@ def lambda_handler(event, context):
                 #     'Access-Control-Allow-Credentials': 'true',
                 # }
             }
-            
+
     except Exception as e:
         logger.error(f"Error in get_bad_habits_handler: {str(e)}")
         return {

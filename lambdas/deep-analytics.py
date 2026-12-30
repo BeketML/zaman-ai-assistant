@@ -3,7 +3,7 @@ import boto3
 import uuid
 import logging
 from datetime import datetime
-import os 
+import os
 from typing import List, Dict
 from datetime import timedelta
 from decimal import Decimal
@@ -15,7 +15,7 @@ import requests
 import time
 
 REGION = "eu-central-1"
-MODEL_ID = ""
+MODEL_ID = "arn:aws:bedrock:eu-central-1:REDACTED:inference-profile/eu.anthropic.claude-3-7-sonnet-20250219-v1:0"
 
 # Web Search Lambda configuration
 WEB_SEARCH_LAMBDA_URL = "REDACTED/"
@@ -35,7 +35,7 @@ def get_transactions(start_date, end_date, user_id):
     # Convert user_id to integer if it is a string
     if isinstance(user_id, str):
         user_id = int(user_id)
-    
+
     response = table.query(
         KeyConditionExpression=Key('user_id').eq(user_id),
         FilterExpression=Attr('date').between(start_date, end_date)
@@ -160,25 +160,25 @@ def clean_json_response(response) -> dict:
     if not response:
         logger.warning("Empty response received")
         return {"error": "Empty response"}
-    
+
     try:
         # Strategy 1: Already a dict
         if isinstance(response, dict):
             return response
-        
+
         # Strategy 2: Convert to string if needed
         if not isinstance(response, str):
             response = str(response)
-        
+
         response_stripped = response.strip()
-        
+
         # Strategy 3: Direct JSON parsing
         if response_stripped.startswith('{') and response_stripped.endswith('}'):
             try:
                 return json.loads(response_stripped)
             except json.JSONDecodeError:
                 pass
-        
+
         # Strategy 4: Look for array format (for product lists)
         if response_stripped.startswith('[') and response_stripped.endswith(']'):
             try:
@@ -187,31 +187,31 @@ def clean_json_response(response) -> dict:
                     return parsed_array  # Return list directly for product names
             except json.JSONDecodeError:
                 pass
-        
+
         # Strategy 5: Extract from ```json blocks
         if '```json' in response:
             start_marker = '```json'
             end_marker = '```'
-            
+
             start_index = response.find(start_marker)
             if start_index != -1:
                 start_index += len(start_marker)
                 while start_index < len(response) and response[start_index] in ['\n', '\r', ' ']:
                     start_index += 1
-                
+
                 end_index = response.find(end_marker, start_index)
                 if end_index != -1:
                     json_text = response[start_index:end_index]
                 else:
                     json_text = response[start_index:]
-                
+
                 cleaned_json = json_text.strip()
                 if cleaned_json:
                     try:
                         return json.loads(cleaned_json)
                     except json.JSONDecodeError:
                         pass
-        
+
         # Strategy 6: Extract from any ``` blocks
         if '```' in response:
             code_blocks = response.split('```')
@@ -222,15 +222,15 @@ def clean_json_response(response) -> dict:
                         return json.loads(block)
                     except json.JSONDecodeError:
                         continue
-        
+
         # Strategy 7: Find JSON object by braces
         last_open_brace = response.rfind('{')
         if last_open_brace != -1:
             json_text = response[last_open_brace:]
-            
+
             brace_count = 0
             json_end = -1
-            
+
             for i, char in enumerate(json_text):
                 if char == '{':
                     brace_count += 1
@@ -239,22 +239,22 @@ def clean_json_response(response) -> dict:
                     if brace_count == 0:
                         json_end = i
                         break
-            
+
             if json_end != -1:
                 json_text = json_text[:json_end + 1]
                 try:
                     return json.loads(json_text.strip())
                 except json.JSONDecodeError:
                     pass
-        
+
         # Strategy 8: Find JSON array by brackets
         first_open_bracket = response.find('[')
         if first_open_bracket != -1:
             json_text = response[first_open_bracket:]
-            
+
             bracket_count = 0
             json_end = -1
-            
+
             for i, char in enumerate(json_text):
                 if char == '[':
                     bracket_count += 1
@@ -263,18 +263,18 @@ def clean_json_response(response) -> dict:
                     if bracket_count == 0:
                         json_end = i
                         break
-            
+
             if json_end != -1:
                 json_text = json_text[:json_end + 1]
                 try:
                     return json.loads(json_text.strip())
                 except json.JSONDecodeError:
                     pass
-        
+
         # If all strategies fail, log and return error
         logger.warning(f"Could not parse JSON from response: {response[:200]}...")
         return {"error": "Could not parse JSON", "raw_response": response}
-        
+
     except Exception as e:
         logger.error(f"Unexpected error in clean_json_response: {e}")
         return {"error": "Parsing error", "raw_response": response, "error_details": str(e)}
@@ -354,7 +354,7 @@ class FinancialAnalysisChain:
     def __init__(self):
         self.categories = [
             "Транспорт",
-            "Такси и каршеринг", 
+            "Такси и каршеринг",
             "Питание и магазины",
             "Связь и интернет",
             "ЖКХ и квитанции",
@@ -369,21 +369,21 @@ class FinancialAnalysisChain:
             "Автомобили и парковка",
             "Другое"
         ]
-    
+
     def step1_categorize_purchases(self, top_purchases: pd.Series) -> dict:
         """Step 1: Categorize purchases."""
         if top_purchases is None or top_purchases.empty:
             return {"categories": [], "categorized_purchases": []}
-        
+
         purchases_dict = top_purchases.head(30).to_dict()
-        
+
         purchases_dict_clean = {}
         for key, value in purchases_dict.items():
             if hasattr(value, '__float__'):
                 purchases_dict_clean[key] = float(value)
             else:
                 purchases_dict_clean[key] = value
-        
+
         prompt = f"""Categorize these purchases into the following categories (ONLY use exact category names as given, do NOT translate or make new categories):
 Categories: {', '.join(self.categories)}
 
@@ -398,10 +398,10 @@ Return JSON in the following format:
 }}
 
 Important: ONLY use categories from the provided list above. Do not translate them."""
-        
+
         response, input_tokens, output_tokens = model_invoke(prompt)
         logger.info(f"Step 1 - Categories: Input tokens: {input_tokens}, Output tokens: {output_tokens}")
-        
+
         result = clean_json_response(response)
         if isinstance(result, dict) and 'error' not in result:
             return result
@@ -416,14 +416,14 @@ Important: ONLY use categories from the provided list above. Do not translate th
                     "category": "Другое"  # Все в категорию "Другое"
                 })
             return {"categorized_purchases": fallback_categorized}
-    
+
     def step2_analyze_bad_habits(self, categorized_data: dict, month_cost: float, year_cost: float) -> dict:
         """Step 2: Analyze bad financial habits from categorized data."""
         try:
             categorized_data_clean = json.loads(json.dumps(categorized_data, default=float))
         except (TypeError, ValueError):
             categorized_data_clean = categorized_data
-        
+
         prompt = f"""Analyze the categorized purchases and identify bad_habits (poor financial habits):
 
 Categorized data: {json.dumps(categorized_data_clean, ensure_ascii=False)}
@@ -445,10 +445,10 @@ Find problematic financial habits and return JSON in the following format:
 }}
 
 Important: ONLY use categories from the provided list above. Do not translate or invent anything."""
-        
+
         response, input_tokens, output_tokens = model_invoke(prompt)
         logger.info(f"Step 2 - Bad habits: Input tokens: {input_tokens}, Output tokens: {output_tokens}")
-        
+
         result = clean_json_response(response)
         if isinstance(result, dict) and 'error' not in result:
             return result
@@ -464,7 +464,7 @@ Important: ONLY use categories from the provided list above. Do not translate or
                     "problem_level": "medium"
                 }]
             }
-    
+
     def step3_generate_recommendations(self, bad_habits_data: dict, month_cost: float, year_cost: float, zamanbank_products: dict) -> str:
         """Step 3: Generate recommendations incorporating ZamanBank products."""
         try:
@@ -473,7 +473,7 @@ Important: ONLY use categories from the provided list above. Do not translate or
         except (TypeError, ValueError):
             bad_habits_data_clean = bad_habits_data
             zamanbank_products_clean = zamanbank_products
-        
+
         prompt = f"""Based on the analysis, provide comprehensive recommendations incorporating suggested ZamanBank products:
 
 Bad_habits analysis: {json.dumps(bad_habits_data_clean.get('bad_habits', [])[:3], ensure_ascii=False)}
@@ -487,12 +487,12 @@ Provide concise, actionable recommendations (3-4 points, 2-3 sentences each) tha
 3. Focus on concrete actions for saving money and improving financial health
 
 Structure: Brief introduction, then numbered recommendations."""
-        
+
         response, input_tokens, output_tokens = model_invoke(prompt)
         logger.info(f"Step 3 - Recommendations: Input tokens: {input_tokens}, Output tokens: {output_tokens}")
-        
+
         return response.strip()
-    
+
     def step4_suggest_zamanbank_products(self, bad_habits_data: dict, categorized_data: dict, month_cost: float) -> dict:
         """Step 4: Suggest ZamanBank products using iterative Perplexity API calls."""
         try:
@@ -502,17 +502,17 @@ Structure: Brief introduction, then numbered recommendations."""
         except (TypeError, ValueError):
             bad_habits_clean = bad_habits_data
             categorized_clean = categorized_data
-        
+
         # Шаг 1: Получаем список названий продуктов ZamanBank
         logger.info("Step 4a: Getting ZamanBank products list...")
         products_list = self._get_zamanbank_products_list(bad_habits_clean, month_cost)
-        
+
         if not products_list:
             logger.warning("Step 4a: Failed to get products list, using fallback")
             return self._get_fallback_zamanbank_products(bad_habits_clean)
-        
+
         logger.info(f"Step 4a: Got {len(products_list)} products: {products_list}")
-        
+
         # Шаг 2: Для каждого продукта получаем детальную информацию
         detailed_products = []
         for i, product_name in enumerate(products_list[:3]):  # Ограничиваем до 3 продуктов
@@ -523,19 +523,19 @@ Structure: Brief introduction, then numbered recommendations."""
                 logger.info(f"Step 4b.{i+1}: Successfully got details for '{product_name}'")
             else:
                 logger.warning(f"Step 4b.{i+1}: Failed to get details for '{product_name}', skipping")
-        
+
         if not detailed_products:
             logger.warning("Step 4b: Failed to get any product details, using fallback")
             return self._get_fallback_zamanbank_products(bad_habits_clean)
-        
+
         return {
             "suggested_products": detailed_products,
             "summary": f"Рекомендуем {len(detailed_products)} продуктов ZamanBank для улучшения финансовой ситуации"
         }
-    
+
     def _get_zamanbank_products_list(self, bad_habits_data: dict, month_cost: float) -> list:
         """Получает список названий продуктов ZamanBank."""
-        
+
         prompt = f"""Based on this financial analysis, suggest ONLY the names of 3-5 ZamanBank products that would help:
 
 Monthly spending: {month_cost} KZT
@@ -550,12 +550,12 @@ Focus on real ZamanBank products like savings accounts, cards, loans, apps."""
             response = self._call_web_search_lambda(prompt)
             if response:
                 products_data = clean_json_response(response)
-                
+
                 # Проверяем, есть ли ошибка в ответе
                 if isinstance(products_data, dict) and 'error' in products_data:
                     logger.warning(f"Error in Perplexity response for products list: {products_data.get('error')}")
                     return self._get_fallback_products_list()
-                
+
                 if isinstance(products_data, list):
                     logger.info(f"Got products list: {products_data}")
                     return products_data[:5]  # Максимум 5 продуктов
@@ -579,14 +579,14 @@ Focus on real ZamanBank products like savings accounts, cards, loans, apps."""
         except Exception as e:
             logger.warning(f"Error getting products list: {e}")
             return self._get_fallback_products_list()
-    
+
     def _get_product_details(self, product_name: str, bad_habits_data: dict, month_cost: float) -> dict:
         """Получает детальную информацию о конкретном продукте."""
-        
+
         prompt = f"""Get detailed information about this specific ZamanBank product: "{product_name}"
 
 User context:
-- Monthly spending: {month_cost} KZT  
+- Monthly spending: {month_cost} KZT
 - Bad habits: {json.dumps(bad_habits_data.get('bad_habits', [])[:2], ensure_ascii=False)}
 
 Provide ONLY JSON with these exact fields:
@@ -606,12 +606,12 @@ Be specific about {product_name} - focus only on this one product."""
             response = self._call_web_search_lambda(prompt)
             if response:
                 product_data = clean_json_response(response)
-                
+
                 # Проверяем, есть ли ошибка в ответе
                 if isinstance(product_data, dict) and 'error' in product_data:
                     logger.warning(f"Error in Perplexity response for {product_name}: {product_data.get('error')}")
                     return self._get_fallback_product_details(product_name)
-                
+
                 if isinstance(product_data, dict) and 'product_name' in product_data:
                     logger.info(f"Got details for {product_name}")
                     return product_data
@@ -624,24 +624,24 @@ Be specific about {product_name} - focus only on this one product."""
         except Exception as e:
             logger.warning(f"Error getting details for {product_name}: {e}")
             return self._get_fallback_product_details(product_name)
-    
+
     def _call_web_search_lambda(self, prompt: str) -> str:
         """Универсальный метод для вызова Web Search Lambda функции."""
-        
+
         headers = {
             "Content-Type": "application/json"
         }
-        
+
         payload = {
             "message": prompt
         }
-        
+
         try:
             response = requests.post(WEB_SEARCH_LAMBDA_URL, headers=headers, json=payload, timeout=45)
-            
+
             if response.status_code == 200:
                 lambda_response = response.json()
-                
+
                 # Извлекаем ответ из body если это lambda response
                 if 'body' in lambda_response:
                     if isinstance(lambda_response['body'], str):
@@ -650,21 +650,21 @@ Be specific about {product_name} - focus only on this one product."""
                         body_data = lambda_response['body']
                 else:
                     body_data = lambda_response
-                
+
                 content = body_data.get('response', '')
                 logger.info(f"Web Search Lambda call successful, response length: {len(content)}")
-                
+
                 # Логируем начало ответа для отладки
                 if content:
                     logger.info(f"Web Search response preview (first 200 chars): {content[:200]}")
-                    
+
                     # Логируем также citations если есть
                     citations = body_data.get('citations', [])
                     if citations:
                         logger.info(f"Got {len(citations)} citations from Web Search Lambda")
                 else:
                     logger.warning("Web Search Lambda returned empty content")
-                
+
                 return content
             elif response.status_code == 503:
                 logger.error(f"Web Search Lambda service unavailable (503)")
@@ -675,18 +675,18 @@ Be specific about {product_name} - focus only on this one product."""
             else:
                 logger.error(f"Web Search Lambda error: {response.status_code}, {response.text}")
                 return None
-                
+
         except requests.exceptions.Timeout:
             logger.error("Web Search Lambda timeout")
             return None
         except Exception as e:
             logger.error(f"Web Search Lambda request error: {e}")
             return None
-    
+
     def _get_fallback_products_list(self) -> list:
         """Fallback список продуктов ZamanBank."""
         return ["ZamanBank Savings Account", "ZamanBank Digital App", "ZamanBank Cashback Card"]
-    
+
     def _get_fallback_product_details(self, product_name: str) -> dict:
         """Fallback детали для конкретного продукта."""
         return {
@@ -698,14 +698,14 @@ Be specific about {product_name} - focus only on this one product."""
             "estimated_savings": "5-15% monthly savings",
             "link": "https://zamanbank.kz"
         }
-    
+
     def _get_fallback_zamanbank_products(self, bad_habits_data: dict) -> dict:
         """Fallback продукты ZamanBank когда Perplexity API недоступен."""
         return {
             "suggested_products": [
                 {
                     "product_name": "ZamanBank Savings Account",
-                    "product_type": "Savings Account", 
+                    "product_type": "Savings Account",
                     "description": "Shariah-compliant savings account with competitive returns",
                     "benefit": "Helps reduce cash withdrawals and build savings",
                     "target_issue": "High cash withdrawals",
@@ -733,24 +733,24 @@ Be specific about {product_name} - focus only on this one product."""
             ],
             "summary": "Рекомендации на основе стандартных продуктов ZamanBank"
         }
-    
-    def execute_chain(self, top_purchases: pd.Series, month_cost: float, year_cost: float, 
+
+    def execute_chain(self, top_purchases: pd.Series, month_cost: float, year_cost: float,
                      start_date: str, end_date: str, user_id: int) -> dict:
         """Executes the full analysis chain."""
-        
+
         try:
             logger.info("Chain Step 1: Categorizing purchases...")
             categorized_data = self.step1_categorize_purchases(top_purchases)
-            
+
             logger.info("Chain Step 2: Analyzing bad habits...")
             bad_habits_data = self.step2_analyze_bad_habits(categorized_data, month_cost, year_cost)
-            
+
             logger.info("Chain Step 3: Suggesting ZamanBank products...")
             zamanbank_products = self.step4_suggest_zamanbank_products(bad_habits_data, categorized_data, month_cost)
-            
+
             logger.info("Chain Step 4: Generating final recommendations incorporating ZamanBank products...")
             recommendations = self.step3_generate_recommendations(bad_habits_data, month_cost, year_cost, zamanbank_products)
-            
+
             final_result = {
                 **bad_habits_data,
                 "month_cost": month_cost,
@@ -759,10 +759,10 @@ Be specific about {product_name} - focus only on this one product."""
                 "zamanbank_products": zamanbank_products,
                 "categorized_data": categorized_data
             }
-            
+
             logger.info(f"Chain completed successfully. Final result keys: {list(final_result.keys())}")
             return final_result
-            
+
         except Exception as e:
             logger.error(f"Error in chain execution: {e}")
             # Fallback: возвращаем базовый результат
@@ -821,14 +821,7 @@ def lambda_handler(event, context):
                 'body': json.dumps({
                     'error': 'Missing required parameters: start_date, end_date, user_id',
                     'status': 0
-                }),
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*',
-                    'Access-Control-Allow-Methods': '*',
-                    'Access-Control-Allow-Headers': '*',
-                    'Access-Control-Allow-Credentials': 'true',
-                }
+                })
             }
 
         logger.info(f"Processing request for user_id: {user_id}, period: {start_date} to {end_date}")
@@ -843,14 +836,7 @@ def lambda_handler(event, context):
                     'user_id': user_id,
                     'period': f"{start_date} to {end_date}",
                     'status': 1
-                }),
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*',
-                    'Access-Control-Allow-Methods': '*',
-                    'Access-Control-Allow-Headers': '*',
-                    'Access-Control-Allow-Credentials': 'true',
-                }
+                })
             }
 
         df = to_df(transcation_hisory)
@@ -874,7 +860,7 @@ def lambda_handler(event, context):
             user_id=user_id
         )
         logger.info(f"Chain analysis completed. Result type: {type(cleaned_analysis)}")
-        
+
         end_time = time.time()
         processing_time = end_time - start_time
 
@@ -898,14 +884,7 @@ def lambda_handler(event, context):
 
         return {
             'statusCode': 200,
-            'body': json.dumps(data, default=str),
-            'headers': {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': '*',
-                'Access-Control-Allow-Headers': '*',
-                'Access-Control-Allow-Credentials': 'true',
-            }
+            'body': json.dumps(data, default=str)
         }
 
     except Exception as e:
@@ -924,14 +903,7 @@ def lambda_handler(event, context):
             'body': json.dumps({
                 'error': str(e),
                 'status': status,
-            }, default=str),
-            'headers': {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': '*',
-                'Access-Control-Allow-Headers': '*',
-                'Access-Control-Allow-Credentials': 'true',
-            }
+            }, default=str)
         }
 
 if __name__ == "__main__":
