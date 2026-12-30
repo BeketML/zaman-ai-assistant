@@ -3,17 +3,16 @@ import boto3
 import os
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
-from enum import Enum
+from pydantic import BaseModel, Field, ValidationError
 import uuid
 import logging
-import requests
-from dateutil.relativedelta import relativedelta
-import re
+from decimal import Decimal
+from boto3.dynamodb.conditions import Key
 from config import ROUTER_SYSTEM_PROMPT
 # Environment variables
 MODEL_ID = os.environ.get('MODEL_ID')
 SESSION_TABLE_NAME = os.environ.get('SESSION_TABLE_NAME')
+CHAT_HISTORY_TABLE = os.environ.get('CHAT_HISTORY_TABLE')
 HABIT_AGENT_ARN = os.environ.get('HABIT_AGENT_ARN')
 TRANSACTION_AGENT_ARN = os.environ.get('TRANSACTION_AGENT_ARN')
 GOAL_AGENT_ARN = os.environ.get('GOAL_AGENT_ARN')
@@ -26,8 +25,7 @@ REGION_NAME = os.environ.get('REGION_NAME')
 # Initialize AWS clients
 dynamodb = boto3.resource('dynamodb', region_name=REGION_NAME)
 session_table = dynamodb.Table(SESSION_TABLE_NAME)
-chat_history_table = os.environ['CHAT_HISTORY_TABLE']
-chat_table = dynamodb.Table(chat_history_table)
+chat_table = dynamodb.Table(CHAT_HISTORY_TABLE)
 
 bedrock_runtime = boto3.client('bedrock-runtime', region_name=REGION_NAME)
 lambda_client = boto3.client('lambda', region_name=REGION_NAME)
@@ -38,23 +36,15 @@ logger.setLevel(logging.INFO)
 
 
 def parse_request_body(event):
+    """Return the payload of a direct invocation or of an HTTP event (body may be JSON-encoded twice)."""
+    body = event.get('body', event)
     try:
-        if 'body' in event:
-            body = event['body']
+        for _ in range(2):
             if isinstance(body, str):
                 body = json.loads(body)
-                logger.info(f"Parsed request body: {body}")
-                if isinstance(body, str):
-                    body = json.loads(body)
-                    logger.info(f"Double Parsed request body: {body}")
-
-            return body
-        else:
-            return event
-    except (json.JSONDecodeError, TypeError) as e:
+    except json.JSONDecodeError as e:
         logger.error(f"Error parsing request body: {e}")
-        logger.error(f"Original body: {event.get('body', 'No body found')}")
-        return {}
+    return body if isinstance(body, dict) else {}
 
 def contextualize_chat_history(chat_history):
     required_keys = ['question', 'answer']
@@ -62,14 +52,13 @@ def contextualize_chat_history(chat_history):
     for item in chat_history:
         contextualized_chat_item = {key: item[key] for key in required_keys if key in item}
         contextualized_chat_history.append(contextualized_chat_item)
-    logger.info(f"Contextualized chat history ({len(contextualized_chat_history)} conversations): {contextualized_chat_history}")
     return contextualized_chat_history
 
 def get_chat_history(user_id: str, limit: int = 5) -> List[Dict]:
     try:
         response = chat_table.query(
             IndexName='user_id-timestamp-index',
-            KeyConditionExpression=boto3.dynamodb.conditions.Key('user_id').eq(user_id),
+            KeyConditionExpression=Key('user_id').eq(user_id),
             ScanIndexForward=False,  # Sort by timestamp descending
             Limit=limit
         )
@@ -80,7 +69,7 @@ def get_chat_history(user_id: str, limit: int = 5) -> List[Dict]:
         return items
 
     except Exception as e:
-        logger.error(f"Error querying chat history for user {user_id}: {str(e)}")  # Fixed: was 'questioning'
+        logger.error(f"Error querying chat history for user {user_id}: {str(e)}")
         return []
 
 def save_chat_message(user_id: str, question: str, answer: str,
@@ -102,12 +91,6 @@ def save_chat_message(user_id: str, question: str, answer: str,
     except Exception as e:
         logger.error(f"Error saving chat message: {str(e)}")
         return None
-
-class AgentType(str, Enum):
-    HABIT = "habit_manager"
-    TRANSACTION = "transaction_analyzer"
-    GOAL = "goal_manager"
-
 
 class CallHabitAgentInput(BaseModel):
     message: str = Field(..., description="Message to send to habit manager")
@@ -213,7 +196,7 @@ class SessionManager:
             if 'Item' in response:
                 return SessionState(**response['Item'])
         except Exception as e:
-            logger.warning(f"Session not found, creating new: {str(e)}")
+            logger.warning(f"Could not load the session, creating a new one: {str(e)}")
 
         # Create new session
         now = int(datetime.now(timezone.utc).timestamp())
@@ -231,155 +214,47 @@ class SessionManager:
     @staticmethod
     def save_session(session: SessionState):
         session.last_updated = int(datetime.now(timezone.utc).timestamp())
-        session_table.put_item(Item=session.model_dump())
+        # DynamoDB rejects floats, so numbers are stored as Decimal
+        item = json.loads(json.dumps(session.model_dump(), default=float), parse_float=Decimal)
+        session_table.put_item(Item=item)
 
 
 # ============= Agent Caller =============
 
 class AgentCaller:
-    # @staticmethod
-    # def calculate_date_interval(current_date : str, delta : str):
-    #     date_obj = datetime.strptime(current_date, "%Y-%m-%d")
-    #     delta = delta.strip()
-
-    #     match = re.match(r'\(([+-])(\d+)-(\d+)-(\d+)\)', delta)
-
-    #     if not match:
-    #         raise ValueError(
-    #             f"Invalid delta format: {delta}. "
-    #             f"Expected format: '(+YY-MM-DD)' or '(-YY-MM-DD)'. "
-    #             f"Example: '(+02-00-07)' for +2 years and 7 days"
-    #         )
-
-    #     sign = match.group(1)
-    #     years = int(match.group(2))
-    #     months = int(match.group(3))
-    #     days = int(match.group(4))
-
-    #     if sign == '-':
-    #         years = -years
-    #         months = -months
-    #         days = -days
-
-    #     new_date = date_obj + relativedelta(years=years, months=months, days=days)
-    #     converted_date = new_date.strftime("%Y-%m-%d")
-    #     return f"{current_date} and {converted_date}"
-
     @staticmethod
-    def call_web_scrapper_agent(message: str) -> dict:
-        payload = {
-            'body': json.dumps({
-                'message': message
-            })
-        }
-
+    def _invoke(function_arn: str, payload: dict) -> dict:
+        """Invoke an agent Lambda synchronously and return its decoded body"""
         response = lambda_client.invoke(
-            FunctionName=WEB_SCRAPPER_ARN,
+            FunctionName=function_arn,
             InvocationType='RequestResponse',
             Payload=json.dumps(payload)
         )
-        logger.info(f"call_web_scrapper_agent response: {response}")
-
         result = json.loads(response['Payload'].read())
-        body = json.loads(result['body'])
-        return body
+        if response.get('FunctionError') or 'body' not in result:
+            raise RuntimeError(f"{function_arn} failed: {result.get('errorType', 'no body in response')}")
+        return json.loads(result['body'])
 
-    @staticmethod
-    def call_habit_agent(user_id: str, message: str) -> dict:
-        payload = {
-            'body': json.dumps({
-                'user_id': user_id,
-                'message': message
-            })
-        }
+    def call_web_scrapper_agent(self, message: str) -> dict:
+        return self._invoke(WEB_SCRAPPER_ARN, {'message': message})
 
-        response = lambda_client.invoke(
-            FunctionName=HABIT_AGENT_ARN,
-            InvocationType='RequestResponse',
-            Payload=json.dumps(payload)
+    def call_habit_agent(self, user_id: str, message: str) -> dict:
+        return self._invoke(HABIT_AGENT_ARN, {'user_id': user_id, 'message': message})
+
+    def call_transaction_agent(self, user_id: str, start_date: str, end_date: str) -> dict:
+        return self._invoke(
+            TRANSACTION_AGENT_ARN,
+            {'user_id': user_id, 'start_date': start_date, 'end_date': end_date}
         )
-        logger.info(f"call_habit_agent response: {response}")
 
-        result = json.loads(response['Payload'].read())
-        body = json.loads(result['body'])
-        return body
+    def call_user_compare_agent(self, user_id: str, message: str) -> dict:
+        return self._invoke(USER_COMPARE_AGENT_ARN, {'user_id': user_id, 'message': message})
 
-    @staticmethod
-    def call_transaction_agent(user_id: str, start_date: str, end_date: str) -> dict:
-        payload = {
-            'user_id': user_id,
-            'start_date': start_date,
-            'end_date': end_date
-        }
+    def call_payment_agent(self, user_id: str, message: str) -> dict:
+        return self._invoke(PAYMENT_AGENT_ARN, {'user_id': user_id, 'message': message})
 
-        response = lambda_client.invoke(
-            FunctionName=TRANSACTION_AGENT_ARN,
-            InvocationType='RequestResponse',
-            Payload=json.dumps(payload)
-        )
-        logger.info(f"call_transaction_agent response: {response}")
-
-        result = json.loads(response['Payload'].read())
-        body = json.loads(result['body'])
-        return body
-
-
-    @staticmethod
-    def call_user_compare_agent(user_id: str, message: str) -> dict:
-        payload = {
-            'user_id': user_id,
-            'message': message
-        }
-
-        response = lambda_client.invoke(
-            FunctionName=USER_COMPARE_AGENT_ARN,
-            InvocationType='RequestResponse',
-            Payload=json.dumps(payload)
-        )
-        logger.info(f"call_user_compare_agent response: {response}")
-
-        result = json.loads(response['Payload'].read())
-        body = json.loads(result['body'])
-        return body
-
-    @staticmethod
-    def call_payment_agent(user_id: str, message: str) -> dict:
-        """Call transaction analyzer agent"""
-        payload = {
-            'user_id': user_id,
-            'message': message
-        }
-
-        response = lambda_client.invoke(
-            FunctionName=PAYMENT_AGENT_ARN,
-            InvocationType='RequestResponse',
-            Payload=json.dumps(payload)
-        )
-        logger.info(f"call_payment_agent response: {response}")
-
-        result = json.loads(response['Payload'].read())
-        body = json.loads(result['body'])
-        return body
-
-    @staticmethod
-    def call_goal_agent(user_id: str, message: str) -> dict:
-        payload = {
-            'body': json.dumps({
-                'user_id': user_id,
-                'message': message
-            })
-        }
-
-        response = lambda_client.invoke(
-            FunctionName=GOAL_AGENT_ARN,
-            InvocationType='RequestResponse',
-            Payload=json.dumps(payload)
-        )
-        logger.info(f"call_goal_agent response: {response}")
-
-        result = json.loads(response['Payload'].read())
-        body = json.loads(result['body'])
-        return body
+    def call_goal_agent(self, user_id: str, message: str) -> dict:
+        return self._invoke(GOAL_AGENT_ARN, {'user_id': user_id, 'message': message})
 
 
 # ============= Router Agent =============
@@ -404,7 +279,7 @@ class RouterAgent:
 
         response = bedrock_runtime.invoke_model(
             modelId=MODEL_ID,
-            body=json.dumps(request)
+            body=json.dumps(request, default=float)  # restored sessions contain Decimal
         )
 
         return json.loads(response["body"].read())
@@ -419,7 +294,6 @@ class RouterAgent:
                     self.session.user_id,
                     validated.message
                 )
-                logger.info(f"Habit agent result: {result}")
                 self.session.agent_results['habit'] = result
                 return {"success": True, "result": result}
 
@@ -428,8 +302,7 @@ class RouterAgent:
                 result = self.agent_caller.call_web_scrapper_agent(
                     validated.message
                 )
-                logger.info(f"Web Scrapper agent result: {result}")
-                self.session.agent_results['payment'] = result
+                self.session.agent_results['web'] = result
                 return {"success": True, "result": result}
 
             elif tool_name == "call_payment_agent":
@@ -438,7 +311,6 @@ class RouterAgent:
                     self.session.user_id,
                     validated.message
                 )
-                logger.info(f"Payment agent result: {result}")
                 self.session.agent_results['payment'] = result
                 return {"success": True, "result": result}
 
@@ -448,7 +320,6 @@ class RouterAgent:
                     self.session.user_id,
                     validated.message
                 )
-                logger.info(f"User compare agent result: {result}")
                 self.session.agent_results['compare'] = json.dumps(result)
                 return {"success": True, "result": result}
 
@@ -459,7 +330,6 @@ class RouterAgent:
                     validated.start_date,
                     validated.end_date
                 )
-                logger.info(f"Transaction agent result: {result}")
                 self.session.agent_results['transaction'] = json.dumps(result)
                 return {"success": True, "result": result}
 
@@ -501,27 +371,37 @@ class RouterAgent:
                 return {"success": False, "error": f"Unknown tool: {tool_name}"}
 
         except Exception as e:
-            logger.error(f"Tool execution error: {str(e)}")
-            return {"success": False, "error": str(e)}
+            logger.exception(f"Tool {tool_name} failed")
+            if isinstance(e, ValidationError):
+                return {"success": False, "error": f"Invalid input for {tool_name}"}
+            return {"success": False, "error": f"{tool_name} is unavailable right now"}
 
-    def process_message(self, user_message: str, chat_history: str) -> dict:
+    def process_message(self, user_message: str, chat_history: List[dict]) -> dict:
 
         if self.session.pending_approval:
             if user_message.lower() in ['yes', 'approve', 'confirm', 'ok']:
-                approval_result = self._execute_pending_approval()
-                self.session.pending_approval = None
-                user_message = f"User approved. Result: {json.dumps(approval_result)}"
+                user_message = (
+                    "User approved. Now run the approved action with the matching agent tool: "
+                    f"{json.dumps(self.session.pending_approval, default=float)}"
+                )
             elif user_message.lower() in ['no', 'cancel', 'reject']:
                 self.session.pending_approval = None
                 return {
                     "response": "Action cancelled.",
                     "requires_input": False
                 }
+            # Any other reply goes to the model, a later "ok" must not approve this action
+            self.session.pending_approval = None
 
-        self.session.messages.append({
-            "role": "user",
-            "content": user_message
-        })
+        messages = self.session.messages
+        if messages and messages[-1]["role"] == "user":
+            # The last turn stopped on tool results: roles must alternate, so extend that turn
+            messages[-1]["content"].append({"type": "text", "text": user_message})
+        else:
+            messages.append({
+                "role": "user",
+                "content": [{"type": "text", "text": user_message}]
+            })
 
         max_iterations = 10
         iteration = 0
@@ -563,6 +443,11 @@ class RouterAgent:
                             "content": json.dumps(result)
                         })
 
+                # Every tool_use needs its tool_result, also when the turn ends here
+                self.session.messages.append({
+                    "role": "user",
+                    "content": tool_results
+                })
                 SessionManager.save_session(self.session)
 
                 if waiting_for_user:
@@ -578,11 +463,6 @@ class RouterAgent:
                         "requires_input": False
                     }
 
-                self.session.messages.append({
-                    "role": "user",
-                    "content": tool_results
-                })
-
             else:
                 logger.warning(f"Unexpected stop reason: {response['stop_reason']}")
                 return {
@@ -594,12 +474,6 @@ class RouterAgent:
             "response": "Maximum iterations reached. Please try again.",
             "requires_input": False
         }
-
-    def _execute_pending_approval(self) -> dict:
-        if not self.session.pending_approval:
-            return {"success": False, "error": "No pending approval"}
-
-        return {"success": True, "message": "Action executed"}
 
     @staticmethod
     def _extract_text(content: List[dict]) -> str:
@@ -622,8 +496,14 @@ def lambda_handler(event, context):
                 },
             }
         event = parse_request_body(event)
-        user_id = event['user_id']
-        message = event['message']
+        user_id = event.get('user_id')
+        message = event.get('message')
+        if not user_id or not message:
+            return {
+                'statusCode': 400,
+                'body': json.dumps({'error': 'user_id and message are required'})
+            }
+        user_id = str(user_id)
         session_id = event.get('session_id', f"{user_id}-{uuid.uuid4()}")
 
         session = SessionManager.get_or_create_session(session_id, user_id)
@@ -643,9 +523,9 @@ def lambda_handler(event, context):
             })
         }
 
-    except Exception as e:
-        logger.error(f"Error: {str(e)}", exc_info=True)
+    except Exception:
+        logger.exception("Error in lambda handler")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)})
+            'body': json.dumps({'error': 'Internal server error'})
         }
