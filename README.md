@@ -191,7 +191,7 @@ This is a hackathon prototype, not software for real money or real customers.
 | [Dulatbay](https://github.com/Dulatbay) | Backend and frontend | [zaman-back](https://github.com/Dulatbay/zaman-back), [zaman-front](https://github.com/Dulatbay/zaman-front) |
 | [Erdos06](https://github.com/Erdos06) | Backend and frontend | [zaman-back](https://github.com/Dulatbay/zaman-back), [zaman-front](https://github.com/Dulatbay/zaman-front) |
 
-The backend and the frontend were imported with their commit history, so the original authorship is preserved. Access keys, service addresses and files with demo transactions or design materials were removed from the history before publication.
+The backend and the frontend were written by Dulatbay and Erdos06 and imported here as a snapshot, then adjusted. Their commit history is in the original repositories. Access keys, service addresses and files with demo transactions or design materials were removed from the imported code.
 
 ## License
 
