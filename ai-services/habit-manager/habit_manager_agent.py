@@ -1,11 +1,13 @@
 import json
 import boto3
 import os
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 from datetime import datetime, timezone
 from typing import List, Optional
 import logging
 import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from config import SYSTEM_PROMPT
 # Environment variables
 MODEL_ID = os.environ.get('MODEL_ID')
@@ -23,23 +25,15 @@ logger.setLevel(logging.INFO)
 
 
 def parse_request_body(event):
+    """Return the payload of a direct invocation or of an HTTP event (body may be JSON-encoded twice)."""
+    body = event.get('body', event)
     try:
-        if 'body' in event:
-            body = event['body']
+        for _ in range(2):
             if isinstance(body, str):
                 body = json.loads(body)
-                logger.info(f"Parsed request body: {body}")
-                if isinstance(body, str):
-                    body = json.loads(body)
-                    logger.info(f"Double Parsed request body: {body}")
-
-            return body
-        else:
-            return event
-    except (json.JSONDecodeError, TypeError) as e:
+    except json.JSONDecodeError as e:
         logger.error(f"Error parsing request body: {e}")
-        logger.error(f"Original body: {event.get('body', 'No body found')}")
-        return {}
+    return body if isinstance(body, dict) else {}
 
 # ============= Pydantic Models =============
 
@@ -74,7 +68,8 @@ class ToolResponse(BaseModel):
 class Habit(BaseModel):
     habit_id: str
     user_id: str
-    create_date: int
+    create_date: int  # Unix seconds
+    timestamp: int  # Unix milliseconds, the sort key shared with backend/
     habit_description: str
     status: str = "active"
 
@@ -122,12 +117,13 @@ class HabitManager:
         """Creates a new habit"""
         try:
             habit_id = f"{self.user_id}-{str(uuid.uuid4())[:8]}"
-            create_date = int(datetime.now(timezone.utc).timestamp())
+            now = datetime.now(timezone.utc).timestamp()
 
             habit = Habit(
                 habit_id=habit_id,
                 user_id=self.user_id,
-                create_date=create_date,
+                create_date=int(now),
+                timestamp=int(now * 1000),
                 habit_description=input_data.habit_description
             )
             habits_table.put_item(Item=habit.model_dump())
@@ -138,16 +134,16 @@ class HabitManager:
                 data={"habit_id": habit_id}
             )
 
-        except Exception as e:
-            logger.error(f"Error creating habit: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+        except Exception:
+            logger.exception("Error creating habit")
+            return ToolResponse(success=False, error="Could not create the habit")
 
     def list_habits(self, input_data: ListHabitsInput) -> ToolResponse:
         """Lists all habits for a user"""
         try:
             response = habits_table.query(
                 IndexName='user_id-index',
-                KeyConditionExpression=boto3.dynamodb.conditions.Key('user_id').eq(self.user_id),
+                KeyConditionExpression=Key('user_id').eq(self.user_id),
             )
             habits = response.get('Items', [])
             habits.reverse()
@@ -157,15 +153,17 @@ class HabitManager:
                 data={"habits": habits, "count": len(habits)}
             )
 
-        except Exception as e:
-            logger.error(f"Error listing habits: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+        except Exception:
+            logger.exception("Error listing habits")
+            return ToolResponse(success=False, error="Could not list habits")
 
     def delete_habit(self, input_data: DeleteHabitInput) -> ToolResponse:
         """Deletes a specific habit"""
         try:
             habits_table.delete_item(
-                Key={'habit_id': input_data.habit_id}
+                Key={'habit_id': input_data.habit_id},
+                ConditionExpression='user_id = :uid',
+                ExpressionAttributeValues={':uid': self.user_id}
             )
 
             return ToolResponse(
@@ -174,8 +172,10 @@ class HabitManager:
             )
 
         except Exception as e:
-            logger.error(f"Error deleting habit: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+            if isinstance(e, ClientError) and e.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                return ToolResponse(success=False, error=f"Habit {input_data.habit_id} not found")
+            logger.exception("Error deleting habit")
+            return ToolResponse(success=False, error="Could not delete the habit")
 
     def update_habit(self, input_data: UpdateHabitInput) -> ToolResponse:
         """Updates an existing habit"""
@@ -183,8 +183,10 @@ class HabitManager:
             habits_table.update_item(
                 Key={'habit_id': input_data.habit_id},
                 UpdateExpression="SET habit_description = :desc",
+                ConditionExpression='user_id = :uid',
                 ExpressionAttributeValues={
-                    ':desc': input_data.new_description
+                    ':desc': input_data.new_description,
+                    ':uid': self.user_id
                 }
             )
 
@@ -194,8 +196,10 @@ class HabitManager:
             )
 
         except Exception as e:
-            logger.error(f"Error updating habit: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+            if isinstance(e, ClientError) and e.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                return ToolResponse(success=False, error=f"Habit {input_data.habit_id} not found")
+            logger.exception("Error updating habit")
+            return ToolResponse(success=False, error="Could not update the habit")
 
 
 # ============= Agent =============
@@ -236,7 +240,7 @@ class Agent:
 
     def _execute_tool(self, tool_name: str, tool_input: dict) -> ToolResponse:
         """Execute a tool with validated input"""
-        logger.info(f"Executing tool: {tool_name} with input: {tool_input}")
+        logger.info(f"Executing tool: {tool_name}")
 
         # Validate input using Pydantic
         input_model = self.TOOL_INPUT_MODELS.get(tool_name)
@@ -346,12 +350,18 @@ def lambda_handler(event, context):
             })
         }
 
-    except Exception as e:
-        logger.error(f"Error in lambda handler: {str(e)}", exc_info=True)
+    except ValidationError as e:
+        logger.warning(f"Invalid request: {e.error_count()} validation error(s)")
+        return {
+            'statusCode': 400,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'user_id and message are required strings'})
+        }
+
+    except Exception:
+        logger.exception("Error in lambda handler")
         return {
             'statusCode': 500,
-            'body': json.dumps({
-                'error': 'Internal server error',
-                'details': str(e)
-            })
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
         }

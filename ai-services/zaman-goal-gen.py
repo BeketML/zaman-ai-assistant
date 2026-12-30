@@ -1,11 +1,16 @@
 import json
 import boto3
 import os
+import re
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+from dateutil import parser
+from dateutil.relativedelta import relativedelta
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import logging
 import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 # Environment variables
 MODEL_ID = os.environ.get('MODEL_ID')
@@ -16,7 +21,6 @@ USER_TABLE = os.environ.get('USER_TABLE')
 # Initialize AWS clients
 dynamodb = boto3.resource('dynamodb', region_name=REGION_NAME)
 goals_table = dynamodb.Table(GOALS_TABLE_NAME)
-dynamodb = boto3.resource('dynamodb', region_name=REGION_NAME)
 user_table = dynamodb.Table(USER_TABLE)
 bedrock_runtime = boto3.client('bedrock-runtime', region_name=REGION_NAME)
 
@@ -93,7 +97,7 @@ class Goal(BaseModel):
 class GoalEntity(BaseModel):
     goal_id: str
     user_id: str
-    timestamp: int
+    timestamp: int  # Unix milliseconds, the sort key shared with backend/
     goal_title: str
     goal_cost: int
     goal_cost_collected: int = 0
@@ -154,9 +158,6 @@ class GoalManager:
 
     @staticmethod
     def _parse_deadline(deadline_str: str) -> Optional[int]:
-        from dateutil import parser
-        from dateutil.relativedelta import relativedelta
-
         if not deadline_str:
             return None
 
@@ -168,14 +169,13 @@ class GoalManager:
             if deadline_date.tzinfo is None:
                 deadline_date = deadline_date.replace(tzinfo=timezone.utc)
             return int(deadline_date.timestamp())
-        except:
+        except (ValueError, OverflowError):
             pass
 
         # Handle relative dates
         deadline_lower = deadline_str.lower().strip()
 
         # Extract number and unit
-        import re
         match = re.search(r'(\d+)\s*(day|week|month|year)s?', deadline_lower)
         if match:
             amount = int(match.group(1))
@@ -325,10 +325,9 @@ Examples:
             return goals
 
         except Exception as e:
-            logger.error(f"Error extracting goals from LLM: {str(e)}")
-            raise Exception(f"Failed to parse goals: {str(e)}")
+            raise RuntimeError("Failed to parse goals from the model response") from e
 
-    def _validate_and_process_goals(self, goals: List[Goal]) -> List[Goal]:
+    def _validate_and_process_goals(self, goals: List[Goal]) -> List[Tuple[Goal, Optional[int]]]:
         processed_goals = []
 
         for goal in goals:
@@ -361,18 +360,12 @@ Examples:
             # Update deadline in the Goal object for entity creation
             goal.deadline = str(calculated["deadline"]) if calculated["deadline"] else None
 
-            logger.info(f"Processed goal '{goal.title}': cost={goal.cost}, "
-                       f"period={goal.payment_period}, period_cost={goal.payment_period_cost}, "
-                       f"deadline={calculated['deadline']}")
-
             processed_goals.append((goal, calculated["deadline"]))
 
         return processed_goals
 
     def create_goal(self, input_data: CreateGoalInput) -> ToolResponse:
         try:
-            logger.info(f"Creating goals from description: {input_data.goal_description}")
-
             # Extract goals using LLM
             goals = self._extract_goals_from_llm(input_data.goal_description)
 
@@ -386,7 +379,7 @@ Examples:
             processed_goals = self._validate_and_process_goals(goals)
 
             # Create entities
-            timestamp = int(datetime.now(timezone.utc).timestamp())
+            timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
             created_goals = []
 
             for goal, deadline_timestamp in processed_goals:
@@ -408,7 +401,7 @@ Examples:
                 # Save to DynamoDB
                 goals_table.put_item(Item=entity.model_dump())
                 created_goals.append(entity.model_dump())
-                logger.info(f"Created goal: {goal_id} - {goal.title}")
+                logger.info(f"Created goal: {goal_id}")
 
             # Generate response message
             titles = [g['goal_title'] for g in created_goals]
@@ -424,15 +417,15 @@ Examples:
                 data={"goals": created_goals, "count": len(created_goals)}
             )
 
-        except Exception as e:
-            logger.error(f"Error creating goals: {str(e)}", exc_info=True)
-            return ToolResponse(success=False, error=str(e))
+        except Exception:
+            logger.exception("Error creating goals")
+            return ToolResponse(success=False, error="Could not create the goals")
 
     def list_goals(self, input_data: ListGoalsInput) -> ToolResponse:
         try:
             response = goals_table.query(
                 IndexName='user_id-index',
-                KeyConditionExpression=boto3.dynamodb.conditions.Key('user_id').eq(self.user_id),
+                KeyConditionExpression=Key('user_id').eq(self.user_id),
             )
 
             goals = response.get('Items', [])
@@ -450,58 +443,63 @@ Examples:
                 data={"goals": goals, "count": len(goals)}
             )
 
-        except Exception as e:
-            logger.error(f"Error listing goals: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+        except Exception:
+            logger.exception("Error listing goals")
+            return ToolResponse(success=False, error="Could not list goals")
 
     def delete_goal(self, input_data: DeleteGoalInput) -> ToolResponse:
+        """Deletes a goal and returns the collected money to the account balance"""
         try:
+            user = user_table.get_item(Key={'user_id': self.user_id}).get('Item')
+            if not user:
+                return ToolResponse(success=False, error=f"User {self.user_id} not found")
 
-            user_response = user_table.get_item(
-                Key={'user_id': self.user_id}
-            )
-            if 'Item' not in user_response:
-                return ToolResponse(
-                    success=False,
-                    error=f"User {self.user_id} not found"
-                )
-            user = user_response['Item']
+            goal = goals_table.get_item(Key={'goal_id': input_data.goal_id}).get('Item')
+            if not goal or goal.get('user_id') != self.user_id:
+                return ToolResponse(success=False, error=f"Goal {input_data.goal_id} not found")
 
-            goal_response = goals_table.get_item(
-                Key={'goal_id': input_data.goal_id}
-            )
-
-            if 'Item' not in goal_response:
-                return ToolResponse(
-                    success=False,
-                    error=f"Payment {input_data.goal_id} not found"
-                )
-            goal = goal_response['Item']
-
-            account_balance = user.get('account_balance')
-            goal_cost_collected = goal.get('goal_cost_collected')
-            new_balance = account_balance + goal_cost_collected
-
-            user_table.update_item(
-                Key={'user_id': self.user_id},
-                UpdateExpression="SET account_balance = :new_balance",
-                ExpressionAttributeValues={
-                    ':new_balance': new_balance
-                }
-            )
-
-            goal = goals_table.delete_item(
-                Key={'goal_id': input_data.goal_id}
+            collected = goal.get('goal_cost_collected', 0)
+            self._transact(
+                balance_delta=collected,
+                goal_operation={'Delete': {
+                    'TableName': GOALS_TABLE_NAME,
+                    'Key': {'goal_id': input_data.goal_id},
+                    'ConditionExpression': 'user_id = :uid AND (attribute_not_exists(goal_cost_collected) OR goal_cost_collected = :old)',
+                    'ExpressionAttributeValues': {':uid': self.user_id, ':old': collected}
+                }}
             )
 
             return ToolResponse(
                 success=True,
-                message=f"Successfully deleted goal: {goal} and balance now is {new_balance}"
+                message=f"Successfully deleted goal: {goal.get('goal_title')} and balance now is {user.get('account_balance', 0) + collected}"
             )
 
         except Exception as e:
-            logger.error(f"Error deleting goal: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+            return self._write_error(e, "Could not delete the goal")
+
+    def _transact(self, balance_delta, goal_operation: dict) -> None:
+        """Apply a balance change and a goal change atomically; the balance never goes below zero."""
+        values = {':delta': balance_delta, ':zero': 0}
+        balance_guard = {'ConditionExpression': 'attribute_exists(user_id)', 'ExpressionAttributeValues': values}
+        if balance_delta < 0:
+            balance_guard['ConditionExpression'] = 'account_balance >= :needed'
+            values[':needed'] = -balance_delta
+        dynamodb.meta.client.transact_write_items(TransactItems=[
+            {'Update': {
+                'TableName': USER_TABLE,
+                'Key': {'user_id': self.user_id},
+                'UpdateExpression': 'SET account_balance = if_not_exists(account_balance, :zero) + :delta',
+                **balance_guard
+            }},
+            goal_operation
+        ])
+
+    @staticmethod
+    def _write_error(e: Exception, message: str) -> ToolResponse:
+        if isinstance(e, ClientError) and e.response['Error']['Code'] == 'TransactionCanceledException':
+            return ToolResponse(success=False, error="The balance or the goal changed meanwhile, nothing was saved")
+        logger.error(message, exc_info=e)
+        return ToolResponse(success=False, error=message)
 
     def update_goal(self, input_data: UpdateGoalInput) -> ToolResponse:
         """Updates an existing goal and recalculates dependent values"""
@@ -545,19 +543,23 @@ Examples:
             new_payment_period = input_data.new_payment_period if input_data.new_payment_period else current_payment_period
             new_payment_period_cost = input_data.new_payment_period_cost if input_data.new_payment_period_cost is not None else current_payment_period_cost
             new_deadline = input_data.new_deadline if input_data.new_deadline is not None else current_deadline
-            account_balance = user.get('account_balance')
-            goal_cost_collected = goal.get('goal_cost_collected')
-            if transfer != 0:
-                account_balance -= transfer
-                goal_cost_collected += transfer
-                user_table.update_item(
-                    Key={'user_id': self.user_id},
-                    UpdateExpression="SET account_balance = :new_balance",
-                    ExpressionAttributeValues={
-                        ':new_balance': account_balance
-                    }
-                )
+            old_collected = goal.get('goal_cost_collected', 0)
+            goal_cost_collected = old_collected + transfer
+            if transfer > user.get('account_balance', 0):
+                return ToolResponse(success=False, error="Insufficient account balance for this transfer")
+            if goal_cost_collected < 0:
+                return ToolResponse(success=False, error=f"Only {old_collected} KZT is collected on this goal")
 
+            # Drop the value that has to follow from the changed ones, otherwise nothing is recalculated
+            now = datetime.now(timezone.utc).timestamp()
+            if input_data.new_payment_period_cost is not None and input_data.new_deadline is None:
+                new_deadline = None
+            elif (
+                (input_data.new_cost is not None or input_data.new_deadline is not None or input_data.new_payment_period)
+                and input_data.new_payment_period_cost is None
+                and new_deadline and new_deadline > now
+            ):
+                new_payment_period_cost = None
 
             # Recalculate dependent values
             calculated = self._calculate_goal_values(
@@ -597,6 +599,11 @@ Examples:
                 update_parts.append("payment_period_cost = :period_cost")
                 expr_values[':period_cost'] = calculated["payment_period_cost"]
 
+                update_parts.append("completed = :completed")
+                expr_values[':completed'] = bool(
+                    calculated["goal_cost"] and goal_cost_collected >= calculated["goal_cost"]
+                )
+
                 if calculated["deadline"]:
                     update_parts.append("deadline = :deadline")
                     expr_values[':deadline'] = calculated["deadline"]
@@ -608,7 +615,9 @@ Examples:
                 if input_data.new_payment_period_cost is not None:
                     updates.append(f"periodic payment to kzt{calculated['payment_period_cost']}")
                 if input_data.new_deadline is not None:
-                    updates.append(f"deadline updated")
+                    updates.append("deadline")
+                if transfer:
+                    updates.append(f"collected amount to kzt{goal_cost_collected}")
 
             if not update_parts:
                 return ToolResponse(
@@ -617,18 +626,27 @@ Examples:
                 )
 
             # Add last_updated timestamp
-            timestamp = int(datetime.now(timezone.utc).timestamp())
+            timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
             update_parts.append("last_updated = :ts")
             expr_values[':ts'] = timestamp
 
             # Update the goal
-            goals_table.update_item(
-                Key={'goal_id': input_data.goal_id},
-                UpdateExpression="SET " + ", ".join(update_parts),
-                ExpressionAttributeValues=expr_values
-            )
+            goal_update = {
+                'Key': {'goal_id': input_data.goal_id},
+                'UpdateExpression': "SET " + ", ".join(update_parts),
+                'ExpressionAttributeValues': expr_values
+            }
+            if transfer:
+                expr_values[':old_collected'] = old_collected
+                self._transact(balance_delta=-transfer, goal_operation={'Update': {
+                    'TableName': GOALS_TABLE_NAME,
+                    'ConditionExpression': 'attribute_not_exists(goal_cost_collected) OR goal_cost_collected = :old_collected',
+                    **goal_update
+                }})
+            else:
+                goals_table.update_item(**goal_update)
 
-            logger.info(f"Updated goal {input_data.goal_id}: {calculated}")
+            logger.info(f"Updated goal {input_data.goal_id}")
 
             return ToolResponse(
                 success=True,
@@ -637,8 +655,7 @@ Examples:
             )
 
         except Exception as e:
-            logger.error(f"Error updating goal: {str(e)}", exc_info=True)
-            return ToolResponse(success=False, error=str(e))
+            return self._write_error(e, "Could not update the goal")
 
 
 # ============= Agent =============
@@ -679,7 +696,7 @@ class Agent:
 
     def _execute_tool(self, tool_name: str, tool_input: dict) -> ToolResponse:
         """Execute a tool with validated input"""
-        logger.info(f"Executing tool: {tool_name} with input: {tool_input}")
+        logger.info(f"Executing tool: {tool_name}")
 
         # Validate input using Pydantic
         input_model = self.TOOL_INPUT_MODELS.get(tool_name)
@@ -806,41 +823,18 @@ def lambda_handler(event, context):
             })
         }
 
-    except Exception as e:
-        logger.error(f"Error in lambda handler: {str(e)}", exc_info=True)
+    except ValidationError as e:
+        logger.warning(f"Invalid request: {e.error_count()} validation error(s)")
+        return {
+            'statusCode': 400,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'user_id and message are required strings'})
+        }
+
+    except Exception:
+        logger.exception("Error in lambda handler")
         return {
             'statusCode': 500,
             'headers': {'Content-Type': 'application/json'},
-            'body': json.dumps({
-                'error': 'Internal server error',
-                'details': str(e)
-            })
+            'body': json.dumps({'error': 'Internal server error'})
         }
-
-
-# ============= For Local Testing =============
-
-# if __name__ == "__main__":
-#     # Test events
-#     test_events = [
-#         {
-#             "user_id": "12345",
-#             "message": "I want to save kzt 5000 for a new laptop, buy a car worth kzt 20000, and save for a vacation to Europe"
-#         },
-#         {
-#             "user_id": "12345",
-#             "message": "Show me my goals"
-#         }
-#     ]
-
-#     # Set environment variables for local testing
-#     os.environ['MODEL_ID'] = 'anthropic.claude-sonnet-4-20250514-v1:0'
-#     os.environ['GOALS_TABLE_NAME'] = 'user_goals'
-#     os.environ['REGION_NAME'] = 'us-east-1'
-
-#     for i, test_event in enumerate(test_events, 1):
-#         print(f"\n{'='*80}")
-#         print(f"Test {i}: {test_event['message']}")
-#         print('='*80)
-#         result = lambda_handler(test_event, None)
-#         print(json.dumps(result, indent=2))
