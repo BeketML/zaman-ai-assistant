@@ -1,11 +1,11 @@
 import json
 import boto3
 import os
-from datetime import datetime, timezone
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 from typing import List, Optional
 import logging
-import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from config import SYSTEM_PROMPT
 # Environment variables
 MODEL_ID = os.environ.get('MODEL_ID')
@@ -16,7 +16,6 @@ REGION_NAME = os.environ.get('REGION_NAME')
 # Initialize AWS clients
 dynamodb = boto3.resource('dynamodb', region_name=REGION_NAME)
 payments_table = dynamodb.Table(USER_PAYMENTS_TABLE)
-dynamodb = boto3.resource('dynamodb', region_name=REGION_NAME)
 user_table = dynamodb.Table(USER_TABLE)
 
 bedrock_runtime = boto3.client('bedrock-runtime', region_name=REGION_NAME)
@@ -26,23 +25,15 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 def parse_request_body(event):
+    """Return the payload of a direct invocation or of an HTTP event (body may be JSON-encoded twice)."""
+    body = event.get('body', event)
     try:
-        if 'body' in event:
-            body = event['body']
+        for _ in range(2):
             if isinstance(body, str):
                 body = json.loads(body)
-                logger.info(f"Parsed request body: {body}")
-                if isinstance(body, str):
-                    body = json.loads(body)
-                    logger.info(f"Double Parsed request body: {body}")
-
-            return body
-        else:
-            return event
-    except (json.JSONDecodeError, TypeError) as e:
+    except json.JSONDecodeError as e:
         logger.error(f"Error parsing request body: {e}")
-        logger.error(f"Original body: {event.get('body', 'No body found')}")
-        return {}
+    return body if isinstance(body, dict) else {}
 
 # ============= Pydantic Models =============
 
@@ -62,17 +53,6 @@ class ToolResponse(BaseModel):
     message: Optional[str] = None
     error: Optional[str] = None
     data: Optional[dict] = None
-
-
-class Payment(BaseModel):
-    required_payment_id: str
-    cost: int
-    user_id: str
-    create_at: str
-    name: str
-    paid: bool
-    payment_day: str
-    updated_at: str
 
 
 class LambdaRequest(BaseModel):
@@ -109,7 +89,7 @@ class PaymentManager:
         try:
             response = payments_table.query(
                 IndexName='user_id-index',
-                KeyConditionExpression=boto3.dynamodb.conditions.Key('user_id').eq(self.user_id),
+                KeyConditionExpression=Key('user_id').eq(self.user_id),
             )
             payments = response.get('Items', [])
             payments.reverse()
@@ -119,69 +99,64 @@ class PaymentManager:
                 data={"payments": payments, "count": len(payments)}
             )
 
-        except Exception as e:
-            logger.error(f"Error listing payments: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+        except Exception:
+            logger.exception("Error listing payments")
+            return ToolResponse(success=False, error="Could not list payments")
 
     def pay_payment(self, input_data: PayPaymentInput) -> ToolResponse:
-        """Deletes a specific payment"""
+        """Pays a payment from the account balance"""
+        payment_id = input_data.required_payment_id
         try:
-            user_response = user_table.get_item(
-                Key={'user_id': self.user_id}
-            )
-            if 'Item' not in user_response:
-                return ToolResponse(
-                    success=False,
-                    error=f"User {self.user_id} not found"
-                )
-            user = user_response['Item']
+            user = user_table.get_item(Key={'user_id': self.user_id}).get('Item')
+            if not user:
+                return ToolResponse(success=False, error=f"User {self.user_id} not found")
 
-            payment_response = payments_table.get_item(
-                Key={'required_payment_id': input_data.required_payment_id}
-            )
+            payment = payments_table.get_item(Key={'required_payment_id': payment_id}).get('Item')
+            if not payment or payment.get('user_id') != self.user_id:
+                return ToolResponse(success=False, error=f"Payment {payment_id} not found")
+            if payment.get('paid'):
+                return ToolResponse(success=False, error=f"Payment {payment_id} is already paid")
 
-            if 'Item' not in payment_response:
-                return ToolResponse(
-                    success=False,
-                    error=f"Payment {input_data.required_payment_id} not found"
-                )
-            payment = payment_response['Item']
+            # backend/ writes payment_cost, older records use cost
+            payment_cost = payment.get('payment_cost', payment.get('cost'))
+            if payment_cost is None:
+                return ToolResponse(success=False, error=f"Payment {payment_id} has no cost")
 
             account_balance = user.get('account_balance', 0)
-            payment_cost = payment.get('cost', 0)
-            if payment_cost <= account_balance:
-                new_balance = account_balance - payment_cost
-
-                user_table.update_item(
-                    Key={'user_id': self.user_id},
-                    UpdateExpression="SET account_balance = :new_balance",
-                    ExpressionAttributeValues={
-                        ':new_balance': new_balance
-                    }
-                )
-
-                payments_table.update_item(
-                    Key={'required_payment_id': input_data.required_payment_id},
-                    UpdateExpression="SET paid = :paid",
-                    ExpressionAttributeValues={
-                        ':paid': True
-                    }
-                )
-
-                return ToolResponse(
-                    success=True,
-                    message=f"Payment {input_data.required_payment_id} paid successfully. New balance: {new_balance}"
-                )
-            else:
+            if payment_cost > account_balance:
                 return ToolResponse(
                     success=False,
-                    message=f"Payment {input_data.required_payment_id} wasn't paid due to insufficient balance. Required: {payment_cost}, Available: {account_balance}"
+                    message=f"Payment {payment_id} wasn't paid due to insufficient balance. Required: {payment_cost}, Available: {account_balance}"
                 )
 
+            # Both updates succeed or fail together, so money cannot be charged twice
+            dynamodb.meta.client.transact_write_items(TransactItems=[
+                {'Update': {
+                    'TableName': USER_TABLE,
+                    'Key': {'user_id': self.user_id},
+                    'UpdateExpression': 'SET account_balance = account_balance - :cost',
+                    'ConditionExpression': 'account_balance >= :cost',
+                    'ExpressionAttributeValues': {':cost': payment_cost}
+                }},
+                {'Update': {
+                    'TableName': USER_PAYMENTS_TABLE,
+                    'Key': {'required_payment_id': payment_id},
+                    'UpdateExpression': 'SET paid = :true',
+                    'ConditionExpression': 'attribute_not_exists(paid) OR paid = :false',
+                    'ExpressionAttributeValues': {':true': True, ':false': False}
+                }}
+            ])
+
+            return ToolResponse(
+                success=True,
+                message=f"Payment {payment_id} paid successfully. New balance: {account_balance - payment_cost}"
+            )
 
         except Exception as e:
-            logger.error(f"Error deleting payment: {str(e)}")
-            return ToolResponse(success=False, error=str(e))
+            if isinstance(e, ClientError) and e.response['Error']['Code'] == 'TransactionCanceledException':
+                return ToolResponse(success=False, error="The balance or the payment changed meanwhile, nothing was paid")
+            logger.exception("Error paying payment")
+            return ToolResponse(success=False, error="Could not pay the payment")
 
 # ============= Agent =============
 
@@ -219,7 +194,7 @@ class Agent:
 
     def _execute_tool(self, tool_name: str, tool_input: dict) -> ToolResponse:
         """Execute a tool with validated input"""
-        logger.info(f"Executing tool: {tool_name} with input: {tool_input}")
+        logger.info(f"Executing tool: {tool_name}")
 
         # Validate input using Pydantic
         input_model = self.TOOL_INPUT_MODELS.get(tool_name)
@@ -329,12 +304,18 @@ def lambda_handler(event, context):
             })
         }
 
-    except Exception as e:
-        logger.error(f"Error in lambda handler: {str(e)}", exc_info=True)
+    except ValidationError as e:
+        logger.warning(f"Invalid request: {e.error_count()} validation error(s)")
+        return {
+            'statusCode': 400,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'user_id and message are required strings'})
+        }
+
+    except Exception:
+        logger.exception("Error in lambda handler")
         return {
             'statusCode': 500,
-            'body': json.dumps({
-                'error': 'Internal server error',
-                'details': str(e)
-            })
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
         }
